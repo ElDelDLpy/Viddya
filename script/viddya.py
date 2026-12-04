@@ -15,8 +15,9 @@
 #         settings NN MM  -> applies the option and prints "Label: value"
 #       To add a setting, add a row to SETTINGS: the shortcut does not need to change.
 # Folders (next to the script, in ~/Documents/Viddya/): Downloads/ (result), Cache/ (list), Temp/ (temporary files)
-# Marks: apple + check = Apple-compatible as is (copied without re-encoding)
-#         arrow ↻     = probably needs conversion (ffmpeg + videotoolbox/aac)
+# Marks: check ✔︎   = Apple-compatible as is (copied without re-encoding)
+#         check ✔︎?  = codec not detected, it may already be compatible (the real file is checked after downloading)
+#         arrow ↻    = probably needs conversion (ffmpeg + videotoolbox/aac)
 # The list is built BEFORE downloading, only from what yt-dlp says, and it is sometimes wrong. That is why, when
 # each download finishes, the REAL FILE IS CHECKED (container, codecs, pixel format) and only then is it decided:
 # compatible -> copied | only the container differs -> repackaged | not compatible -> converted.
@@ -93,8 +94,8 @@ def cfg_load():
 
 cfg_load()
 
-APPLE = "\uf8ff"
-OK = APPLE + "\u2714\ufe0e"
+OK = "\u2714\ufe0e"
+UNK = OK + "?"
 CONV = "\u21bb"
 CACHE = os.path.join(CACHE_DIR, "Viddya_cache.json")
 INFO = os.path.join(CACHE_DIR, "Viddya_info.json")
@@ -183,11 +184,6 @@ def list_head(info):
     head = safe_title(author, HEAD_AUTHOR_MAX, True) if any(ch.isalnum() for ch in author) else ""
     title = safe_title(info.get("title"), HEAD_TITLE_MAX, True)
     return (head + "\n" + title) if head else title
-
-
-def codec_text(c):
-    """Codec for the list: unknown ("?") gets the Apple mark before it."""
-    return APPLE + "?" if c == "?" else c
 
 
 def unique_path(path):
@@ -1013,8 +1009,9 @@ def build_list(info):
         proto = str(f.get("protocol") or "")
         tag = " hls" if "m3u8" in proto else (" dash" if "dash" in proto else "")
         tbr = f.get("tbr") or f.get("vbr")
-        items.append(dict(kind="m" if muxed else "v", fid=f["format_id"], ok=ok, height=h,
-                          label="%s%s %s %s%s%s%s %s" % (("%dp" % h) if h else f.get("format_id"), str(fps) if fps > 30 else "", codec_text(fam(f)[0]),
+        vc = fam(f)[0]
+        items.append(dict(kind="m" if muxed else "v", fid=f["format_id"], ok=ok, height=h, unk=(vc == "?"),
+                          label="%s%s %s %s%s%s%s %s" % (("%dp" % h) if h else f.get("format_id"), str(fps) if fps > 30 else "", vc,
                                                           f.get("ext", ""), " +audio" if muxed else "", tag,
                                                           (" %dk" % tbr) if tbr else "", mb(size_of(f, dur)))))
     abest = {}
@@ -1026,16 +1023,16 @@ def build_list(info):
             abest[key] = f
     for f in abest.values():  # dict keeps insertion order = yt-dlp order (best first)
         ok = a_ok(f)
-        items.append(dict(kind="a", fid=f["format_id"], ok=ok,
-                          label="%s %s %s %dk%s" % (t("audio"), codec_text((f.get("acodec") or "?").split(".")[0]), f.get("ext"), f.get("abr") or 0,
+        ac = (f.get("acodec") or "?").split(".")[0]
+        items.append(dict(kind="a", fid=f["format_id"], ok=ok, unk=(ac == "?"),
+                          label="%s %s %s %dk%s" % (t("audio"), ac, f.get("ext"), f.get("abr") or 0,
                                                        "" if ok else " \u2192 m4a")))
-    # Everything that carries the Apple mark goes first: apple + check (compatible as is), then apple + "?" (unknown codec,
-    # may turn out compatible), then the rest (need conversion). Video before audio. The sort is stable, so inside each
-    # group yt-dlp's own order (best first) is kept.
-    items.sort(key=lambda it: (it["kind"] == "a", 0 if it["ok"] else (1 if APPLE in it["label"] else 2)))
+    # First the check (compatible as is), then the unknown codec ("?", may turn out compatible), then the rest (need
+    # conversion). Video before audio. The sort is stable, so inside each group yt-dlp's own order (best first) is kept.
+    items.sort(key=lambda it: (it["kind"] == "a", 0 if it["ok"] else (1 if it["unk"] else 2)))
     lines, used = [], set()
     for it in items:
-        line = "%s %s" % (OK if it["ok"] else CONV, it["label"])
+        line = "%s %s" % (OK if it["ok"] else (UNK if it["unk"] else CONV), it["label"])
         if line in used:  # same text twice: tell them apart with the format id
             line += " [%s]" % it["fid"]
         used.add(line)
