@@ -15,13 +15,19 @@
 #         settings NN MM  -> applies the option and prints "Label: value"
 #       To add a setting, add a row to SETTINGS: the shortcut does not need to change.
 # Folders (next to the script, in ~/Documents/Viddya/): Downloads/ (result), Cache/ (list), Temp/ (temporary files)
+# New in 1.1.0 (stable base = 1.0.0):
+#   * While downloading, the banner title shows the speed next to "Viddya" (e.g. "Viddya · 2.3 MB/s").
+#   * Every file gets the original author (and the full original title) in its metadata.
+#   * `list` ends with a line "===Title" (the shortcut shows it in the format list: "Viddya · Title").
+#   * The file name keeps the title (safe and short); if the same title is downloaded again, a variant is created: "Title (2).mp4".
 # Marks: apple + check = Apple-compatible as is (copied without re-encoding)
 #         arrow ↻     = probably needs conversion (ffmpeg + videotoolbox/aac)
 # The list is built BEFORE downloading, only from what yt-dlp says, and it is sometimes wrong. That is why, when
 # each download finishes, the REAL FILE IS CHECKED (container, codecs, pixel format) and only then is it decided:
 # compatible -> copied | only the container differs -> repackaged | not compatible -> converted.
-# viddya-rev: check26  (the shortcut looks for this mark to know whether it must reinstall the script)
-import sys, os, re, json, glob, shutil, time, copy, threading, subprocess, atexit
+# viddya-version: 1.1.0  (1.0.0 = stable; the shortcut v1.1.0 needs this version or newer)
+#   python3 ~/Documents/Viddya/viddya.py version  -> prints the version
+import sys, os, re, json, glob, shutil, time, copy, threading, subprocess, atexit, unicodedata
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DOWNLOADS = os.path.join(BASE, "Downloads")
@@ -29,6 +35,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
+VERSION = "1.1.0"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -133,6 +140,95 @@ TXT = {
 
 def t(key):
     return TXT[key][1 if LANG == "es" else 0]
+
+
+# --- Safe and short titles --------------------------------------------------------------------
+# One for the file name (FILE_MAX) and a shorter one for the progress banner (SHOW_MAX). They remove what
+# breaks file names, the shell or the banner (emoji, control characters, / \\ : * ? " < > | $ ` etc.)
+# and cut at a word boundary. The FULL original title always goes to the file metadata.
+FILE_MAX = 60      # characters of the title in the file name
+FILE_MAX_BYTES = 150
+SHOW_MAX = 32      # characters of the title in the progress banner
+_SEP = re.compile(r"\s*[/\\|]+\s*")
+_DROP = re.compile(r"[*?\"<>$`^~#%;!{}\[\]=@]")
+
+
+def safe_title(raw, maxlen=FILE_MAX, ell=False, maxbytes=FILE_MAX_BYTES):
+    s = unicodedata.normalize("NFKC", str(raw or ""))
+    s = s.replace("&", " y " if LANG == "es" else " and ")
+    s = "".join(" " if ch in "\r\n\t" else ch for ch in s
+                if unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Cn", "So", "Sk")
+                and not 0xFE00 <= ord(ch) <= 0xFE0F or ch in "\r\n\t")
+    s = _SEP.sub(" - ", s).replace(":", " -")
+    s = _DROP.sub("", s)
+    s = re.sub(r"\s+", " ", s)
+    s = re.sub(r"(?:\s*-\s*){2,}", " - ", s).strip(" .-_,")
+    if not s:
+        return "video"
+    room = maxlen - (1 if ell else 0)
+    if len(s) <= maxlen and len(s.encode("utf-8")) <= maxbytes:
+        return s
+    s = s[:room]
+    while len(s.encode("utf-8")) > maxbytes:
+        s = s[:-1]
+    k = s.rfind(" ")
+    if k >= len(s) * 0.6:
+        s = s[:k]
+    s = s.rstrip(" .-_,'(")
+    return (s + "\u2026") if ell else (s or "video")
+
+
+def unique_path(path):
+    """If the file already exists (same title downloaded again), returns a variant: 'Title (2).mp4', 'Title (3).mp4'..."""
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    n = 2
+    while os.path.exists("%s (%d)%s" % (base, n, ext)):
+        n += 1
+    return "%s (%d)%s" % (base, n, ext)
+
+
+def pick_author(info):
+    """Original author of the video according to yt-dlp (artist/creator, otherwise channel/uploader)."""
+    if not isinstance(info, dict):
+        return ""
+    for k in ("artist", "creator", "uploader", "channel", "uploader_id"):
+        v = info.get(k)
+        if isinstance(v, (list, tuple)):
+            v = ", ".join(str(x) for x in v if x)
+        if v and str(v).strip():
+            return str(v).strip()
+    return ""
+
+
+def meta_text(s, maxlen=250):
+    """Text for a metadata value written on the command line: no control characters and nothing the shell could interpret."""
+    s = unicodedata.normalize("NFC", str(s or ""))
+    s = "".join(" " if ch in "\r\n\t" else ch for ch in s if unicodedata.category(ch) not in ("Cc", "Cs", "Co", "Cn") or ch in "\r\n\t")
+    s = s.replace('"', "'").replace("\\", "/")
+    for ch in "$`":
+        s = s.replace(ch, "")
+    return re.sub(r"\s+", " ", s).strip()[:maxlen]
+
+
+def meta_args(meta):
+    """ffmpeg -metadata options: original title, author (artist + album artist) and source page."""
+    if not meta:
+        return []
+    out = []
+    for key, val in (("title", meta.get("title")), ("artist", meta.get("author")),
+                     ("album_artist", meta.get("author")), ("comment", meta.get("url"))):
+        val = meta_text(val)
+        if val:
+            out += ["-metadata", q("%s=%s" % (key, val))]
+    return out
+
+
+def fmt_speed(bps):
+    if not bps or bps <= 0:
+        return ""
+    return ("%.1f MB/s" % (bps / 1048576.0)) if bps >= 1048576 else ("%d KB/s" % round(bps / 1024.0))
 
 
 V_OK = ("avc1", "h264", "hvc1", "hev1", "hevc")
@@ -652,14 +748,21 @@ def mmss(sec):
     return "%d:%02d" % (sec // 60, sec % 60)
 
 
-def set_title(name="Viddya"):
+_title = ["Viddya"]
+
+
+def set_title(name=None):
+    """Progress banner title. With a name it stores it; without one it repeats the last one (the video title stays
+    during the whole process, errors included)."""
+    if name:
+        _title[0] = name
     try:
-        os.system('progress --title "%s" 2>/dev/null' % clean(name)[:40])
+        os.system('progress --title "%s" 2>/dev/null' % (clean(_title[0])[:40] or "Viddya"))
     except Exception:
         pass
 
 
-def run_bg(fn, label, span=(0, 0), frac_fn=None, every=1.5, on_beat=None):
+def run_bg(fn, label, span=(0, 0), frac_fn=None, every=1.5, on_beat=None, extra=None):
     """Runs fn() in a thread; the main thread beats (progress) until it finishes.
     frac_fn() -> 0..1 (or None) reads the real progress the worker thread keeps leaving."""
     box = {}
@@ -691,7 +794,12 @@ def run_bg(fn, label, span=(0, 0), frac_fn=None, every=1.5, on_beat=None):
         except Exception:
             fr = None
         target = lo + (hi - lo) * max(0.0, min(1.0, fr or 0.0))
-        report(target, "%s %s %s" % (lab(), G_TIME, mmss(time.time() - t0)), bump=True)
+        ex = ""
+        try:
+            ex = extra() if extra else ""
+        except Exception:
+            ex = ""
+        report(target, "%s %s %s%s" % (lab(), G_TIME, mmss(time.time() - t0), (" \u00b7 " + ex) if ex else ""), bump=True)
     if "e" in box:
         raise box["e"]
     return box.get("r")
@@ -954,7 +1062,8 @@ def cmd_list(url):
                 os.remove(INFO)
             except OSError:
                 pass
-    json.dump(dict(url=url, title=info.get("title", "video"), id=info.get("id", ""), duration=info.get("duration") or 0,
+    json.dump(dict(url=url, title=info.get("title") or "video", id=info.get("id", ""), duration=info.get("duration") or 0,
+                   author=pick_author(info), page=info.get("webpage_url") or url,
                    items=items, langs=ldata), open(CACHE, "w", encoding="utf-8"), ensure_ascii=False)
     out = list(lines)
     out.append("---")  # separator: formats above, audio languages below (empty if there are not several)
@@ -962,6 +1071,7 @@ def cmd_list(url):
         for code, l in sorted(ldata.items(), key=lambda kv: (not kv[1]["default"], kv[0])):
             out.append("%s %s %s %dk%s" % (code, OK if l["ok"] else CONV, l["ext"], l["abr"],
                                            " \u2605" if l["default"] else ""))
+    out.append("===" + safe_title(info.get("title"), 60, True))  # last line: original title for the shortcut's menus ("=" never appears in a safe title)
     print("\n".join(out))
     buzz("ready", True)
 
@@ -1065,18 +1175,20 @@ def thermal_label(base):
     return lab
 
 
-def run_ffmpeg(args, out, tmpdir, dur=0):
-    buzz("conv")
+def run_ffmpeg(args, out, tmpdir, dur=0, label=None, vib=True):
+    if vib:
+        buzz("conv")
     prog = os.path.join(tmpdir, "ff_prog.txt")
     cmd = "ffmpeg -y -hide_banner -loglevel error -nostats -progress %s %s" % (q(prog), " ".join(args))
 
     def frac():
         m = re.findall(r"out_time_us=(\d+)", open(prog).read())
         return min(float(m[-1]) / 1e6 / dur, 1.0) if (m and dur) else None
-    run_bg(lambda: os.system(cmd), thermal_label(G_CONV + " " + t("conv")), U_PROCESS, frac)
+    label = label or (G_CONV + " " + t("conv"))
+    run_bg(lambda: os.system(cmd), thermal_label(label), U_PROCESS, frac)
     if not os.path.exists(out) or os.path.getsize(out) == 0:
         # fallback: some ffmpeg builds only work in the main thread (no heartbeat)
-        report(U_PROCESS[0], G_CONV + " " + t("conv"), bump=True)
+        report(U_PROCESS[0], label, bump=True)
         os.system(cmd)
 
 
@@ -1425,19 +1537,48 @@ def run_plans(plans, out, tmp, dur):
     return None
 
 
-def assemble(it, files, langs, title, tmp, dur):
+def tag_copy(src, dst, ma, tmp, dur):
+    """Copies the streams as they are (no re-encoding) writing the metadata. False if ffmpeg could not do it."""
+    ext = os.path.splitext(dst)[1].lower()
+    extra = ["-id3v2_version", "3"] if ext == ".mp3" else (["-movflags", "+faststart"] if ext in (".mp4", ".m4a", ".m4v", ".mov") else [])
+    args = ["-i", q(src), "-map", "0:v?", "-map", "0:a?", "-c", "copy"] + ma + extra + [q(dst)]
+    run_ffmpeg(args, dst, tmp, dur, G_PROC + " " + t("proc"), False)
+    if os.path.exists(dst) and os.path.getsize(dst) > 0:
+        return True
+    try:
+        os.remove(dst)
+    except OSError:
+        pass
+    return False
+
+
+def put_file(src, dst, ma, tmp, dur):
+    """Leaves the file in Downloads/ with its metadata; if ffmpeg cannot, it is copied as is."""
+    if ma and tag_copy(src, dst, ma, tmp, dur):
+        return
+    shutil.copyfile(src, dst)
+
+
+def assemble(it, files, langs, title, tmp, dur, meta=None):
     """Checks the ALREADY DOWNLOADED files and leaves the result in Downloads/.
     Really compatible -> copy | only the container differs -> repackage | not compatible -> convert.
     files = [(path, kind, info)]. Returns (output, how, parts, checked); how = copy | remux | conv | kept | failed.
-    If the conversion fails: with a single file the original is kept (kept); with several nothing is deleted (failed)."""
+    If the conversion fails: with a single file the original is kept (kept); with several nothing is deleted (failed).
+    meta = dict(title, author, url): written in the metadata of EVERY result (also in the copies). If ffmpeg refuses the
+    metadata, it is tried again without it, so a download is never lost because of it.
+    The name never overwrites: if it already exists, a variant is created (Title (2).mp4)."""
     report(U_DOWNLOAD[1], G_SCAN + " " + t("check"), bump=True)
     ds = [describe(p, i, tmp) for p, _, i in files]
     checked = all(x["src"] == "file" for x in ds)
     report(U_PROCESS[0], G_PROC + " " + t("proc"), bump=True)
     x, info0, src0 = ds[0], files[0][2], q(files[0][0])
     audio_only = it["kind"] == "a"
-    out = os.path.join(DOWNLOADS, "%s%s.%s" % (title, (" [%s]" % langs[0]) if audio_only and langs else "", "m4a" if audio_only else "mp4"))
-    plans = None
+    good = a_good(x, True) if audio_only else False
+    ext = "m4a" if audio_only else "mp4"
+    if audio_only and good and x["fmt"] == "mp3":   # loose mp3: compatible as is, kept as .mp3 (not as a fake .m4a)
+        ext = "mp3"
+    out = unique_path(os.path.join(DOWNLOADS, "%s%s.%s" % (title, (" [%s]" % langs[0]) if audio_only and langs else "", ext)))
+    ma = meta_args(meta)
 
     def att():
         try:
@@ -1446,19 +1587,21 @@ def assemble(it, files, langs, title, tmp, dur):
             size = 0
         return video_attempts(x, info0, size, dur, tmp)
 
-    if audio_only:
-        good = a_good(x, True)
-        if good and x["fmt"] == "mp3":       # loose mp3: compatible as is, kept as .mp3 (not as a fake .m4a)
-            out = out[:-3] + "mp3"
-        elif not (good and x["box"]):
-            conv = (["-i", src0, "-vn", "-c:a", "aac", "-b:a", "256k", q(out)], [t("audio").lower()])
-            remux = (["-i", src0, "-vn", "-c:a", "copy"] + ([] if x["a"] in ("aac", "alac") else ["-f", "mp4"]) + [q(out)], [])
-            plans = ([remux] if good else []) + [conv]
-    elif it["kind"] == "m":
-        vg, ag = v_good(x), a_good(x)
-        if not (vg and ag and x["box"] and not x["retag"]):
+    def make_plans(ma):
+        """List/generator of (ffmpeg arguments, converted parts), or None if the file only has to be copied."""
+        if audio_only:
+            if good and (ext == "mp3" or x["box"]):
+                return None
+            conv = (["-i", src0, "-vn", "-c:a", "aac", "-b:a", "256k"] + ma + [q(out)], [t("audio").lower()])
+            remux = (["-i", src0, "-vn", "-c:a", "copy"] + ([] if x["a"] in ("aac", "alac") else ["-f", "mp4"]) + ma + [q(out)], [])
+            return ([remux] if good else []) + [conv]
+        if it["kind"] == "m":
+            vg, ag = v_good(x), a_good(x)
+            if vg and ag and x["box"] and not x["retag"]:
+                return None
+
             def plan(vo, a):
-                return (["-i", src0] + vargs(x, vo) + aenc_args(None, a) + ["-movflags", "+faststart", q(out)],
+                return (["-i", src0] + vargs(x, vo) + aenc_args(None, a) + ma + ["-movflags", "+faststart", q(out)],
                         ([] if vo is None else [t("video")]) + ([] if a else [t("audio").lower()]))
 
             def gen_m():
@@ -1467,8 +1610,7 @@ def assemble(it, files, langs, title, tmp, dur):
                 if vg or ag:
                     for vo in att():
                         yield plan(vo, False)
-            plans = gen_m()
-    else:
+            return gen_m()
         ins = []
         for p, _, _ in files:
             ins += ["-i", q(p)]
@@ -1481,7 +1623,7 @@ def assemble(it, files, langs, title, tmp, dur):
                 args += aenc_args(k, a)
             parts = ([] if vo is None else [t("video")]) + [(t("audio").lower() + ((" " + langs[k]) if k < len(langs) else ""))
                                                             for k, a in enumerate(aa) if not a]
-            return args + lang_meta(langs) + ["-movflags", "+faststart", q(out)], parts
+            return args + lang_meta(langs) + ma + ["-movflags", "+faststart", q(out)], parts
 
         def gen_v():
             # it always goes through ffmpeg (video and audio must be joined), but only re-encodes what is not compatible
@@ -1490,16 +1632,19 @@ def assemble(it, files, langs, title, tmp, dur):
             if vg or any(ags):
                 for vo in att():
                     yield plan(vo, [False] * len(ags))
-        plans = gen_v()
+        return gen_v()
 
+    plans = make_plans(ma)
     if plans is None:
-        shutil.copyfile(files[0][0], out)
+        put_file(files[0][0], out, ma, tmp, dur)
         return out, "copy", [], checked
     parts = run_plans(plans, out, tmp, dur)
+    if parts is None and ma:                      # ffmpeg did not accept the metadata: again without it
+        parts = run_plans(make_plans([]), out, tmp, dur)
     if parts is None:
         if len(files) == 1:
-            keep = os.path.splitext(out)[0] + os.path.splitext(files[0][0])[1]
-            shutil.copyfile(files[0][0], keep)
+            keep = unique_path(os.path.splitext(out)[0] + os.path.splitext(files[0][0])[1])
+            put_file(files[0][0], keep, ma, tmp, dur)
             return keep, "kept", [], checked
         return out, "failed", [], checked
     return out, ("conv" if parts else "remux"), parts, checked
@@ -1508,11 +1653,11 @@ def assemble(it, files, langs, title, tmp, dur):
 def cmd_get(sel, main, extras):
     d = load()
     it = d["items"][pick(sel, d["items"])]
-    set_title()
+    set_title("Viddya")                              # banner title: "Viddya" (with the speed next to it while downloading)
     report(0, G_PROC + " " + t("init"))
     yt = get_ydl()
     url = d["url"]
-    title = yt.utils.sanitize_filename(d["title"])[:80].replace('"', "").replace("$", "").replace("`", "") or "video"
+    title = safe_title(d["title"], FILE_MAX)         # file name: safe and short; the full title goes to the metadata
 
     langs = []
     for tok in [first_token(main)] + [first_token(x) for x in (extras or "").split(",")]:
@@ -1573,18 +1718,29 @@ def cmd_get(sel, main, extras):
             fail(t("nospace") % (mb(need), mb(free)))
 
     buzz("down")
-    st = {"i": 0, "frac": 0.0, "ticked": 0}
+    st = {"i": 0, "frac": 0.0, "ticked": 0, "sp": None, "ts": 0.0, "last": (0.0, 0)}
 
     def download_all():
         # All the tracks are downloaded one after another in this same thread: the main thread's counter is not
         # waited for between tracks and nothing is checked. The check comes afterwards (assemble).
         for i, (fid, ok, kind) in enumerate(streams):
-            st["i"], st["frac"] = i, 0.0
+            st["i"], st["frac"], st["last"] = i, 0.0, (0.0, 0)
 
             def hook(h):
                 if h.get("status") == "downloading":
                     tot = h.get("total_bytes") or h.get("total_bytes_estimate") or 0
-                    st["frac"] = ((h.get("downloaded_bytes") or 0) / tot) if tot else st["frac"]
+                    dl = h.get("downloaded_bytes") or 0
+                    st["frac"] = (dl / tot) if tot else st["frac"]
+                    now, sp = time.time(), h.get("speed")
+                    if not sp:                       # yt-dlp gave no speed: it is measured here every second
+                        t0, b0 = st["last"]
+                        if not t0:
+                            st["last"] = (now, dl)
+                        elif now - t0 >= 1.0:
+                            sp = (dl - b0) / (now - t0) if dl >= b0 else None
+                            st["last"] = (now, dl)
+                    if sp:
+                        st["sp"], st["ts"] = float(sp), now
             opts = yopts(format=fid, outtmpl=os.path.join(tmp, "s%d.%%(ext)s" % i),
                          progress_hooks=[hook], noprogress=True)
             info = None
@@ -1607,11 +1763,25 @@ def cmd_get(sel, main, extras):
             if st["ticked"] < len(files):
                 time.sleep(.12)
 
+    def speed_txt():                                 # nothing if there is no recent data
+        return fmt_speed(st["sp"]) if (st["sp"] and time.time() - st["ts"] < 8) else ""
+
+    def beat_title():
+        beat()
+        sp = speed_txt()
+        name = ("Viddya \u00b7 " + sp) if sp else "Viddya"
+        if name != st.get("name"):                   # the banner title is only rewritten when it changes
+            st["name"] = name
+            set_title(name)
+
     run_bg(download_all, lambda: "%s %s %d/%d" % (G_DOWN, t("down"), min(st["i"] + 1, n), n),
-           U_DOWNLOAD, lambda: (st["i"] + st["frac"]) / n, on_beat=beat)
+           U_DOWNLOAD, lambda: (st["i"] + st["frac"]) / n, on_beat=beat_title)
+    set_title("Viddya")
     beat()
 
-    out, how, conv_parts, checked = assemble(it, files, langs, title, tmp, d.get("duration") or 0)
+    meta = dict(title=d["title"], author=d.get("author") or pick_author(base) or pick_author(files[0][2]),
+                url=(base or {}).get("webpage_url") or d.get("page") or url)
+    out, how, conv_parts, checked = assemble(it, files, langs, title, tmp, d.get("duration") or 0, meta)
     converted = how == "conv"
 
     if how == "failed":                      # nothing is deleted: the downloaded tracks stay in tmp
@@ -1629,7 +1799,7 @@ def cmd_get(sel, main, extras):
     if checked and how != "kept":
         status = (t("already") if (not it["ok"] and not converted) else t("checked")) + " \u00b7 " + status
     size = "%.1f MB" % (os.path.getsize(out) / 1048576)
-    set_title(title)
+    set_title("Viddya")
     finish(" \u00b7 ".join([G_DONE + " " + t("done"), size, status] + (["audio: " + ", ".join(langs)] if langs else [])))
     print("%s %s" % ("\u26a0\ufe0e" if how == "kept" else (CONV if converted else OK), status))
     print(out)
@@ -1651,6 +1821,9 @@ def main():
         LANG = CFG["lang"]
     hap_sync()
     sys.argv[:] = [sys.argv[0]] + a
+    if sys.argv[1:] == ["version"]:
+        print("Viddya %s" % VERSION)
+        return
     if len(sys.argv) < 3 and sys.argv[1:] != ["settings"]:
         fail(t("usage"))
     c = sys.argv[1]
