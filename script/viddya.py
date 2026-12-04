@@ -1,28 +1,33 @@
 # -*- coding: utf-8 -*-
-# viddya.py — Viddya: yt-dlp para a-Shell mini (se usa desde el atajo "Viddya")
-# Ubicacion: ~/Documents/Viddya/viddya.py  (todo vive en ~/Documents/Viddya/: script, descargas, cache y temporales)
-#   Opciones (antes del comando, en cualquier orden; solo valen para esa ejecucion, no se guardan):
-#     -l en|es                    idioma de los mensajes
-#     --haptic auto|core|system   modo de vibracion (manda sobre haptic_mode de config.json); ej.: viddya.py --haptic system get ...
-#   python3 ~/Documents/Viddya/viddya.py list  URL            -> lista de formatos (una linea por opcion)
-#   python3 ~/Documents/Viddya/viddya.py langs "<linea>"      -> idiomas de audio disponibles (vacio si no hay varios)
-#   python3 ~/Documents/Viddya/viddya.py get "<linea>" "<idioma principal>" "<lin1,lin2,...>"
-#   python3 ~/Documents/Viddya/viddya.py haptic all|scan|ready|down|tick|conv|done|error  -> prueba el Taptic Engine
-# Carpetas (junto al script, en ~/Documents/Viddya/): Descargas/ (resultado), .cache/ (lista), .tmp/ (temporales)
-# Marcas: apple + check = compatible con Apple tal cual (se copia sin recodificar)
-#         flecha ↻     = probablemente requiere conversion (ffmpeg + videotoolbox/aac)
-# La lista se arma ANTES de bajar, solo con lo que dice yt-dlp, y a veces se equivoca. Por eso, al terminar
-# cada descarga se REVISA EL ARCHIVO REAL (contenedor, codecs, formato de pixel) y solo entonces se decide:
-# compatible -> se copia | solo cambia el contenedor -> se reempaqueta | no compatible -> se convierte.
-# viddya-rev: check13  (el atajo busca esta marca para saber si debe reinstalar el script)
+# viddya.py — Viddya: yt-dlp for a-Shell mini (used from the "Viddya" shortcut)
+# Location: ~/Documents/Viddya/viddya.py  (everything lives in ~/Documents/Viddya/: script, downloads, cache and temp files)
+#   Options (before the command, in any order; they only apply to that run and are not saved):
+#     -l en|es                    message language
+#     --haptic auto|core|system   vibration mode (overrides haptic_mode in config.json); e.g.: viddya.py --haptic system get ...
+#   python3 ~/Documents/Viddya/viddya.py list  URL            -> list of formats (one line per option), then a line "---", then the audio
+#                                                               languages (nothing after "---" if there are not several): ONE analysis for everything
+#   python3 ~/Documents/Viddya/viddya.py langs "<line>"      -> available audio languages (empty if there are not several)
+#   python3 ~/Documents/Viddya/viddya.py get "<line>" "<main language>" "<line1,line2,...>"
+#   python3 ~/Documents/Viddya/viddya.py haptic all|scan|ready|down|tick|conv|done|error  -> tests the Taptic Engine
+#   python3 ~/Documents/Viddya/viddya.py settings [NN [MM]]  -> settings menu GENERATED HERE (the shortcut only shows it):
+#         settings        -> one line per setting: "NN Label: current value"
+#         settings NN     -> options of that setting, one per line: "MM option" (current one marked)
+#         settings NN MM  -> applies the option and prints "Label: value"
+#       To add a setting, add a row to SETTINGS: the shortcut does not need to change.
+# Folders (next to the script, in ~/Documents/Viddya/): Downloads/ (result), Cache/ (list), Temp/ (temporary files)
+# Marks: apple + check = Apple-compatible as is (copied without re-encoding)
+#         arrow ↻     = probably needs conversion (ffmpeg + videotoolbox/aac)
+# The list is built BEFORE downloading, only from what yt-dlp says, and it is sometimes wrong. That is why, when
+# each download finishes, the REAL FILE IS CHECKED (container, codecs, pixel format) and only then is it decided:
+# compatible -> copied | only the container differs -> repackaged | not compatible -> converted.
+# viddya-rev: check26  (the shortcut looks for this mark to know whether it must reinstall the script)
 import sys, os, re, json, glob, shutil, time, copy, threading, subprocess, atexit
 
-# Carpeta propia: todo (cache, temporales, descargas) cuelga de la carpeta del script, sin depender del cwd.
 BASE = os.path.dirname(os.path.abspath(__file__))
-DOWNLOADS = os.path.join(BASE, "Descargas")
+DOWNLOADS = os.path.join(BASE, "Downloads")
 CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
-HAP_DIR = os.path.join(BASE, "Haptics")  # patrones .ahap: solo existe mientras la vibracion esta activada
+HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
@@ -34,14 +39,22 @@ try:
 except OSError:
     pass
 
-# --- Configuracion (config.json, visible junto al script; se puede editar a mano) --------------
-#   haptics  : true/false  vibracion en cada etapa (tambien: viddya.py haptics on|off|toggle|status)
-#   haptic_mode : "auto" (Core Haptics y, si falla, haptica de sistema) | "core" (solo Core Haptics, sin respaldo)
-#                 | "system" (solo haptica de sistema) -- tambien: viddya.py haptics auto|core|system
-#   lang     : "auto" (usa el -l del atajo) | "en" | "es"
-#   keep_hdr : true = conserva 10 bits y HDR al convertir | false = convierte siempre a 8 bits (sin tone mapping)
-# Si el archivo falta, esta danado o le faltan claves, se usan los valores por defecto y se reescribe completo.
-CFG_DEFAULT = {"haptics": True, "haptic_mode": "auto", "lang": "auto", "keep_hdr": True}
+# --- Configuration (config.json, next to the script; it can be edited by hand) --------------
+#   haptics  : true/false  vibration at each stage (also: viddya.py haptics on|off|toggle|status)
+#   haptic_mode : "auto" (Core Haptics and, if it fails, system haptics) | "core" (Core Haptics only, no fallback)
+#                 | "system" (system haptics only) -- also: viddya.py haptics auto|core|system
+#   lang     : "auto" (uses the shortcut's -l) | "en" | "es"
+#   keep_hdr : true = keeps 10 bits and HDR when converting | false = always converts to 8 bits (no tone mapping)
+#   check_space  : true = before downloading, checks that there is free space (if it does not fit, it warns and does not download)
+#   thermal_wait : false (default) | true = WARNING only: if the iPhone is in thermal state serious/critical, the progress text
+#                  shows "Hot serious" while converting. It never pauses or stops anything. (The key keeps its old name so
+#                  config.json still works.) Changed from Settings > Thermal warning in the shortcut.
+#   use_cache    : false (default) | true = `list` reuses the last analysis of the SAME url instead of querying the site again
+#                  (only if it is recent, see LIST_CACHE_MAX_AGE, and the video is not a live stream). Without it, every
+#                  `list` queries the site. Also: viddya.py haptics cache on|off|toggle|status|list
+# If the file is missing, corrupt or lacks keys, the default values are used and it is rewritten in full.
+CFG_DEFAULT = {"haptics": True, "haptic_mode": "auto", "lang": "auto", "keep_hdr": True,
+               "check_space": True, "thermal_wait": False, "use_cache": False}
 CFG = dict(CFG_DEFAULT)
 
 
@@ -77,16 +90,17 @@ def cfg_load():
 
 cfg_load()
 
-# Marcas: manzana mordida (U+F8FF) + check = compatible; flecha = conversion.
 OK = "\uf8ff\u2714\ufe0e"
 CONV = "\u21bb"
 CACHE = os.path.join(CACHE_DIR, "Viddya_cache.json")
-INFO = os.path.join(CACHE_DIR, "Viddya_info.json")  # info completa de yt-dlp que dejo `list` para reutilizarla en `get`
-INFO_MAX_AGE = 600  # segundos; pasado ese tiempo los enlaces pueden haber caducado y se vuelve a analizar
+INFO = os.path.join(CACHE_DIR, "Viddya_info.json")
+INFO_MAX_AGE = 600  # seconds; after that the links may have expired and the video is analyzed again
+# `list` (with use_cache on) is stricter than `get`: the age always counts from the REAL extraction (a cache hit never
+# renews it), so a hit must leave time to choose in the shortcut's menus before `get` would have to analyze again.
+LIST_CACHE_MAX_AGE = INFO_MAX_AGE - 180
 
-# --- Idioma de los mensajes (el atajo lo pasa con -l en|es; por defecto ingles) ---------------
 LANG = "en"
-MODE_OVERRIDE = None  # --haptic auto|core|system del atajo: manda sobre config.json solo en esta ejecucion
+MODE_OVERRIDE = None
 TXT = {
     "scan":   ("Analyzing", "Analizando"),
     "down":   ("Downloading", "Descargando"),
@@ -99,8 +113,8 @@ TXT = {
     "nofmt":  ("no downloadable formats found", "no se encontraron formatos descargables"),
     "badsel": ("invalid selection", "seleccion invalida"),
     "nofile": ("the final file was not created (check ffmpeg)", "no se genero el archivo final (revisa ffmpeg)"),
-    "usage":  ("usage: viddya.py [-l en|es] [--haptic auto|core|system] list URL | langs SEL | get SEL [MAIN] [EXTRAS]",
-               "uso: viddya.py [-l en|es] [--haptic auto|core|system] list URL | langs SEL | get SEL [PRINCIPAL] [EXTRAS]"),
+    "usage":  ("usage: viddya.py [-l en|es] [--haptic auto|core|system] list URL | langs SEL | get SEL [MAIN] [EXTRAS] | settings [N [M]]",
+               "uso: viddya.py [-l en|es] [--haptic auto|core|system] list URL | langs SEL | get SEL [PRINCIPAL] [EXTRAS] | settings [N [M]]"),
     "unknown": ("unknown command", "comando desconocido"),
     "converted": ("converted", "convertido"),
     "inst":   ("Installing", "Instalando"),
@@ -112,6 +126,8 @@ TXT = {
     "already": ("already compatible", "ya era compatible"),
     "kept":   ("conversion failed, original kept", "no se pudo convertir, se conservo el original"),
     "convfail": ("could not convert; files kept in", "no se pudo convertir; archivos conservados en"),
+    "nospace": ("not enough free space: need %s, free %s", "no hay espacio suficiente: hacen falta %s y quedan %s"),
+    "cool":   ("Hot", "Caliente"),
 }
 
 
@@ -127,50 +143,43 @@ ISO3 = dict(en="eng", es="spa", fr="fra", de="deu", it="ita", pt="por", ja="jpn"
             cs="ces", el="ell", ro="ron", hu="hun", da="dan", fi="fin", no="nor")
 
 
-# --- Taptic Engine: solo vibracion, sin sonido ------------------------------------------------
-# Cada proceso tiene su patron: scan = analisis, ready = lista lista, down = descarga,
-# conv = conversion, done = finalizado, error = error.
-# 1) Core Haptics (ctypes + patrones AHAP propios (definidos en este script y guardados en Haptics/ mientras esten activados), motor en modo "solo haptica":
-#    no crea audio ni toca la sesion de audio, asi que no pausa musica ni suena nada).
-# 2) Respaldo: haptica de sistema por AudioServices (1519 peek, 1520 pop, 1521 nope; son
-#    vibraciones puras, sin sonido).
-# ("t", tiempo, intensidad, nitidez)  = golpe seco (HapticTransient)
-# ("c", tiempo, duracion, intensidad, nitidez, curva_int[, curva_nit]) = vibracion continua
-#     curva = [(t_relativo, valor), ...]: la de intensidad multiplica, la de nitidez suma.
+# --- Taptic Engine: vibration only, no sound ------------------------------------------------
+# Each process has its own pattern: scan = analysis, ready = list ready, down = download,
+# conv = conversion, done = finished, error = error.
+# 1) Core Haptics (ctypes + own AHAP patterns (defined in this script and kept in Haptics/ while enabled), engine in "haptics only" mode:
+#    it creates no audio and does not touch the audio session, so it neither pauses music nor makes any sound).
+# 2) Fallback: system haptics through AudioServices (1519 peek, 1520 pop, 1521 nope; they are
+#    pure vibrations, no sound).
+# ("t", time, intensity, sharpness)  = sharp tap (HapticTransient)
+# ("c", time, duration, intensity, sharpness, int_curve[, sharp_curve]) = continuous vibration
+#     curve = [(relative_t, value), ...]: the intensity curve multiplies, the sharpness curve adds.
 AHAP_DEF = dict(
-    # scan: dos "ticks" secos y agudos, el segundo mas suave (eco de radar)
     scan=[("t", 0, .80, .86), ("t", .052, .52, .95)],
-    # ready: dos golpes ascendentes, el segundo firme y nitido
     ready=[("t", 0, .58, .60), ("t", .066, .92, .82)],
-    # down: golpe + "caida" suave que se hincha y se apaga
     down=[("t", 0, .78, .50),
           ("c", .012, .150, .42, .22, [(0, .55), (.055, 1), (.150, 0)])],
-    # tick: un solo golpe seco y corto al terminar cada pista descargada (1/n, 2/n...)
     tick=[("t", 0, .70, .90)],
-    # conv: dos engranajes, de menos a mas
     conv=[("t", 0, .66, .56), ("t", .066, .92, .78)],
-    # done: toque + golpe pleno + "floracion" que se desvanece mientras la nitidez baja
     done=[("t", 0, .62, .56), ("t", .115, 1.0, .86),
           ("c", .121, .170, .50, .20, [(0, 1), (.065, .55), (.170, 0)], [(0, .25), (.170, -.20)])],
-    # error: tres golpes descendentes y un "thud" grave y pesado
     error=[("t", 0, .86, .78), ("t", .075, .80, .70), ("t", .155, .76, .60), ("t", .260, 1.0, .28),
            ("c", .262, .120, 1.0, .12, [(0, 1), (.120, 0)])],
 )
-# Respaldo (cuando Core Haptics no arranca, p. ej. con el script corriendo en segundo plano desde un atajo):
-# haptica de sistema por AudioServices. Con solo tres golpes de sistema los patrones AHAP no se pueden
-# imitar, asi que cada etapa se distingue por CANTIDAD de golpes, su fuerza y una vibracion larga final.
-#   1519 = suave | 1520 = fuerte | 1521 = triple seco ("nope") | 4095 = vibracion larga (~0.4 s)
-# [(segundos desde el inicio, id)]; separados 0.12 s para que el sistema no los funda en uno.
+# Fallback (when Core Haptics does not start, e.g. with the script running in the background from a shortcut):
+# system haptics through AudioServices. With only three system taps the AHAP patterns cannot be
+# imitated, so each stage is told apart by the NUMBER of taps, their strength and a final long vibration.
+#   1519 = soft | 1520 = strong | 1521 = dry triple ("nope") | 4095 = long vibration (~0.4 s)
+# [(seconds from the start, id)]; spaced 0.12 s apart so the system does not merge them into one.
 FALLBACK = dict(
-    scan=[(0, 1519), (.12, 1519)],                    # dos suaves
-    ready=[(0, 1519), (.12, 1520)],                   # suave + fuerte
-    down=[(0, 1520)],                                 # uno fuerte
-    tick=[(0, 1519)],                                 # uno suave
-    conv=[(0, 1519), (.12, 1519), (.24, 1519)],       # tres suaves
-    done=[(0, 1519), (.12, 1520), (.30, 4095)],       # suave + fuerte + vibracion larga
-    error=[(0, 1521), (.20, 4095)],                   # triple seco + vibracion larga
+    scan=[(0, 1519), (.12, 1519)],
+    ready=[(0, 1519), (.12, 1520)],
+    down=[(0, 1520)],
+    tick=[(0, 1519)],
+    conv=[(0, 1519), (.12, 1519), (.24, 1519)],
+    done=[(0, 1519), (.12, 1520), (.30, 4095)],
+    error=[(0, 1521), (.20, 4095)],
 )
-FB_LONG = .45  # lo que dura el id 4095
+FB_LONG = .45
 
 
 def _fb_dur(kind):
@@ -178,13 +187,12 @@ def _fb_dur(kind):
     return tm + (FB_LONG if hid == 4095 else .06)
 
 
-_hc = {}   # estado de Core Haptics (motor, runtime ObjC, motivo del fallo)
-_sy = {}   # CoreFoundation / AudioToolbox, cargados solo cuando hacen falta
+_hc = {}   # Core Haptics state (engine, ObjC runtime, reason for the failure)
+_sy = {}   # CoreFoundation / AudioToolbox, loaded only when needed
 _FW = "/System/Library/Frameworks/%s.framework/%s"
 
 
 def _ahap(kind):
-    """Construye el diccionario AHAP (JSON de Core Haptics) del proceso `kind`."""
     r = lambda x: round(float(x), 4)
     pat = []
     for ev in AHAP_DEF[kind]:
@@ -210,8 +218,8 @@ def _ahap(kind):
 
 
 def _sysinfo():
-    """(estado de la app, modo de bajo consumo) como texto, para diagnosticar. Nunca lanza excepcion.
-    estado: active | inactive | background | ? (si el proceso no expone UIApplication, p. ej. dentro de una extension)."""
+    """(app state, low power mode) as text, for diagnostics. Never raises.
+    state: active | inactive | background | ? (if the process does not expose UIApplication, e.g. inside an extension)."""
     state, low = "?", "?"
     try:
         import ctypes as c
@@ -241,7 +249,7 @@ def _sysinfo():
         if has(pcls, "processInfo"):
             pi = send(c.c_void_p)(pcls, sel("processInfo"))
             if has(pi, "isLowPowerModeEnabled"):
-                low = "si" if send(c.c_bool)(pi, sel("isLowPowerModeEnabled")) else "no"
+                low = "yes" if send(c.c_bool)(pi, sel("isLowPowerModeEnabled")) else "no"
         acls = oc.objc_getClass(b"UIApplication")
         if has(acls, "sharedApplication"):
             app = send(c.c_void_p)(acls, sel("sharedApplication"))
@@ -254,7 +262,6 @@ def _sysinfo():
 
 
 def _dur(kind):
-    """Segundos que dura el patron (calculado del propio patron)."""
     end = 0.0
     for ev in AHAP_DEF[kind]:
         end = max(end, ev[1] + (ev[2] if ev[0] == "c" else .01))
@@ -262,7 +269,6 @@ def _dur(kind):
 
 
 def _cf():
-    """CoreFoundation (solo para crear el NSURL del .ahap)."""
     if "cf" not in _sy:
         import ctypes as c
         cf = c.CDLL(_FW % ("CoreFoundation", "CoreFoundation"))
@@ -275,7 +281,6 @@ def _cf():
 
 
 def _at():
-    """AudioToolbox (solo para la haptica de sistema de respaldo)."""
     if "at" not in _sy:
         import ctypes as c
         at = c.CDLL(_FW % ("AudioToolbox", "AudioToolbox"))
@@ -286,8 +291,8 @@ def _at():
 
 
 def _engine():
-    """CHHapticEngine solo-haptica, creado y arrancado una vez por proceso (via runtime de
-    Objective-C). Lanza OSError si el dispositivo no tiene Taptic Engine."""
+    """Haptics-only CHHapticEngine, created and started once per process (through the
+    Objective-C runtime). Raises OSError if the device has no Taptic Engine."""
     if _hc.get("eng"):
         return _hc
     if _hc.get("why"):
@@ -304,36 +309,36 @@ def _engine():
         oc.sel_registerName.restype = c.c_void_p
         oc.sel_registerName.argtypes = [c.c_char_p]
 
-        def send(res, *args):  # objc_msgSend con el prototipo exacto de cada llamada
+        def send(res, *args):
             return c.CFUNCTYPE(res, c.c_void_p, c.c_void_p, *args)(("objc_msgSend", oc))
 
         def sel(n):
             return oc.sel_registerName(n.encode())
 
-        def has(obj, name):  # evita "unrecognized selector", que abortaria todo a-Shell
+        def has(obj, name):  # avoids "unrecognized selector", which would abort all of a-Shell
             return bool(send(c.c_bool, c.c_void_p)(obj, sel("respondsToSelector:"), sel(name)))
 
         cls = oc.objc_getClass(b"CHHapticEngine")
         if not cls:
-            raise OSError("CHHapticEngine no existe")
+            raise OSError("CHHapticEngine does not exist")
         if not has(cls, "capabilitiesForHardware"):
-            raise OSError("CHHapticEngine sin capabilitiesForHardware")
+            raise OSError("CHHapticEngine lacks capabilitiesForHardware")
         caps = send(c.c_void_p)(cls, sel("capabilitiesForHardware"))
         if not caps or not has(caps, "supportsHaptics"):
-            raise OSError("CHHapticEngine sin supportsHaptics")
+            raise OSError("CHHapticEngine lacks supportsHaptics")
         if not send(c.c_bool)(caps, sel("supportsHaptics")):
-            raise OSError("este dispositivo no tiene Taptic Engine")
+            raise OSError("this device has no Taptic Engine")
         err = c.c_void_p(0)
         eng = send(c.c_void_p, c.POINTER(c.c_void_p))(
             send(c.c_void_p)(cls, sel("alloc")), sel("initAndReturnError:"), c.byref(err))
         if not eng:
-            raise OSError("no se pudo crear CHHapticEngine")
-        # Solo vibracion: sin recursos de audio, sin tocar la sesion de audio de a-Shell
-        # (categoria .playback no mezclable: sin esto podria pausar la musica del usuario).
+            raise OSError("could not create CHHapticEngine")
+        # Vibration only: no audio resources, without touching a-Shell's audio session
+        # (non-mixable .playback category: without this it could pause the user's music).
         for name in ("setPlaysHapticsOnly:", "setIsMutedForAudio:", "setAutoShutdownEnabled:"):
             if has(eng, name):
                 send(None, c.c_bool)(eng, sel(name), True)
-        send(c.c_bool, c.POINTER(c.c_void_p))(eng, sel("startAndReturnError:"), c.byref(err))  # calentar
+        send(c.c_bool, c.POINTER(c.c_void_p))(eng, sel("startAndReturnError:"), c.byref(err))
         _hc.update(c=c, send=send, sel=sel, has=has, eng=eng, done=set())
     except Exception as e:
         _hc["why"] = str(e) or type(e).__name__
@@ -342,8 +347,8 @@ def _engine():
 
 
 def _engine_close():
-    """Para y libera el motor. a-Shell corre python3 dentro del mismo proceso de la app: si el motor
-    queda vivo, la siguiente ejecucion en la misma terminal no consigue crear/arrancar otro."""
+    """Stops and releases the engine. a-Shell runs python3 inside the same process as the app: if the engine
+    stays alive, the next run in the same terminal cannot create/start another one."""
     eng = _hc.pop("eng", None)
     if not eng:
         return
@@ -360,12 +365,11 @@ atexit.register(_engine_close)
 
 
 def hap_files():
-    """{ruta: contenido} de los patrones, generados desde AHAP_DEF."""
     return {os.path.join(HAP_DIR, k + ".ahap"): json.dumps(_ahap(k), indent=1) for k in AHAP_DEF}
 
 
 def hap_sync():
-    """Vibracion activada: deja los patrones en Haptics/ (los escribe si faltan o cambiaron). Desactivada: borra la carpeta."""
+    """Vibration enabled: leaves the patterns in Haptics/ (writes them if missing or changed). Disabled: deletes the folder."""
     if not CFG["haptics"]:
         shutil.rmtree(HAP_DIR, ignore_errors=True)
         return
@@ -384,7 +388,6 @@ def hap_sync():
 
 
 def _nserr(h, err):
-    """Texto de un NSError (localizedDescription) o "" si no hay error. Nunca lanza excepcion."""
     try:
         c, send, sel = h["c"], h["send"], h["sel"]
         if not err.value or not h["has"](err.value, "localizedDescription"):
@@ -397,7 +400,6 @@ def _nserr(h, err):
 
 
 def _play_file(h, kind):
-    """Toca el patron leyendo Haptics/<kind>.ahap (si falta lo crea)."""
     path = os.path.join(HAP_DIR, kind + ".ahap")
     if kind not in h["done"]:
         if not os.path.exists(path):
@@ -407,7 +409,7 @@ def _play_file(h, kind):
         h["done"].add(kind)
     c, send, sel, eng = h["c"], h["send"], h["sel"], h["eng"]
     if not (h["has"](eng, "startAndReturnError:") and h["has"](eng, "playPatternFromURL:error:")):
-        _hc["last"] = "archivo: el motor no tiene startAndReturnError:/playPatternFromURL:error:"
+        _hc["last"] = "file: the engine lacks startAndReturnError:/playPatternFromURL:error:"
         return False
     cf = _cf()
     raw = path.encode("utf-8")
@@ -417,7 +419,7 @@ def _play_file(h, kind):
         ok = send(c.c_bool, c.POINTER(c.c_void_p))(eng, sel("startAndReturnError:"), c.byref(err))
         ok2 = bool(ok and send(c.c_bool, c.c_void_p, c.POINTER(c.c_void_p))(
             eng, sel("playPatternFromURL:error:"), url, c.byref(err)))
-        _hc["last"] = "archivo: start=%s play=%s" % (bool(ok), ok2)
+        _hc["last"] = "file: start=%s play=%s" % (bool(ok), ok2)
         if not ok2:
             e = _nserr(h, err)
             if e:
@@ -428,33 +430,33 @@ def _play_file(h, kind):
 
 
 def haptic(kind, force=False):
-    """Toca el patron de `kind` en el Taptic Engine. True si Core Haptics lo acepto.
-    force=True (modo "core") ignora la pausa tras un fallo y lo intenta siempre."""
-    if not force and _hc.get("skip", 0) > time.time():  # fallo hace poco (p. ej. en segundo plano): directo al respaldo
+    """Plays the pattern of `kind` on the Taptic Engine. True if Core Haptics accepted it.
+    force=True ("core" mode) ignores the pause after a failure and always tries."""
+    if not force and _hc.get("skip", 0) > time.time():  # failed recently (e.g. in the background): straight to the fallback
         return False
-    for _ in range(2):  # 2.o intento con un motor nuevo si el sistema paro el anterior
+    for _ in range(2):  # 2nd attempt with a new engine if the system stopped the previous one
         try:
             h = _engine()
             if _play_file(h, kind):
                 return True
-            _engine_close()  # motor parado (p. ej. app suspendida): se libera y se recrea
+            _engine_close()  # engine stopped (e.g. app suspended): it is released and recreated
         except Exception:
             return False
-    _hc["skip"] = time.time() + 15  # se vuelve a intentar Core Haptics pasados 15 s (el fallo puede ser pasajero)
+    _hc["skip"] = time.time() + 15  # Core Haptics is tried again after 15 s (the failure may be temporary)
     return False
 
 
 def buzz(kind, wait=False, force=False):
-    """Vibra con el patron de `kind` (nunca suena). wait=True espera a que termine.
-    Devuelve "taptic", "sistema" o None. No hace nada si la vibracion esta desactivada
-    (config.json: haptics), salvo force=True. Es opcional: si algo falla, el script sigue."""
+    """Vibrates with the pattern of `kind` (never makes sound). wait=True waits for it to finish.
+    Returns "taptic", "system" or None. Does nothing if vibration is disabled
+    (config.json: haptics), except with force=True. It is optional: if something fails, the script goes on."""
     if not force and not CFG["haptics"]:
         return None
     used, spent = None, 0.0
-    mode = MODE_OVERRIDE or CFG["haptic_mode"]  # auto | core (sin respaldo) | system (sin Core Haptics)
+    mode = MODE_OVERRIDE or CFG["haptic_mode"]
     if mode != "system" and haptic(kind, mode == "core"):
         used = "taptic"
-    elif mode != "core":  # respaldo: haptica de sistema
+    elif mode != "core":
         try:
             at = _at()
             t0 = time.time()
@@ -464,7 +466,7 @@ def buzz(kind, wait=False, force=False):
                     time.sleep(wait_s)
                 at.AudioServicesPlaySystemSound(hid)
             spent = time.time() - t0
-            used = "sistema"
+            used = "system"
         except Exception:
             pass
     if wait and used:
@@ -473,32 +475,65 @@ def buzz(kind, wait=False, force=False):
 
 
 def cmd_haptic(which):
-    """Prueba los patrones: `haptic all` o `haptic scan|ready|down|conv|done|error`."""
     kinds = list(AHAP_DEF) if which == "all" else [which]
-    names = {"taptic": "Taptic Engine (Core Haptics)", "sistema": "haptica de sistema (respaldo)"}
+    names = {"taptic": "Taptic Engine (Core Haptics)", "system": "system haptics (fallback)"}
     st, low = _sysinfo()
-    print("app: %s | bajo consumo: %s" % (st, low))
+    print("app: %s | low power: %s" % (st, low))
     for k in kinds:
         if k not in AHAP_DEF:
             fail(t("unknown"))
-        _hc.pop("skip", None)  # en la prueba cada patron intenta Core Haptics de nuevo
-        print("%-6s %s  [%s]" % (k, names.get(buzz(k, True, True), "SIN vibracion"), _hc.get("last", "")))
+        _hc.pop("skip", None)
+        print("%-6s %s  [%s]" % (k, names.get(buzz(k, True, True), "NO vibration"), _hc.get("last", "")))
         time.sleep(.5)
     if _hc.get("why"):
         print("Core Haptics: " + _hc["why"])
-    _engine_close()  # libera el motor para que la siguiente ejecucion en esta terminal funcione
+    _engine_close()  # releases the engine so the next run in this terminal works
     if not CFG["haptics"]:
-        shutil.rmtree(HAP_DIR, ignore_errors=True)  # desactivada: no se dejan archivos
+        shutil.rmtree(HAP_DIR, ignore_errors=True)
 
 
-HAP_OPTIONS = ("auto", "core", "system", "off")  # opciones del menu Haptics del atajo
+HAP_OPTIONS = ("auto", "core", "system", "off")
+THERMAL_OPTIONS = ("on", "off")
+CACHE_OPTIONS = ("on", "off")
 
 
 def cmd_haptics(which):
-    """Vibracion: `haptics list|status|on|off|toggle|auto|core|system` (se guarda en config.json).
-    list = opciones disponibles, una por linea (las usa el menu Haptics del atajo)."""
+    """Vibration: `haptics list|status|on|off|toggle|auto|core|system` (saved in config.json).
+    Also: `haptics thermal list|on|off|toggle|status` (thermal warning while converting).
+    Also: `haptics cache list|on|off|toggle|status` (`list` reuses a recent analysis of the same url).
+    list = available options, one per line (used by the shortcut's Haptics menu)."""
     if which == "list":
         print("\n".join(HAP_OPTIONS))
+        return
+    if which.lower().startswith("cache"):
+        w = which.lower().split()
+        a = w[1] if len(w) == 2 else ""
+        if a == "list":
+            print("\n".join(CACHE_OPTIONS))
+            return
+        if a in ("on", "off"):
+            CFG["use_cache"] = (a == "on")
+        elif a == "toggle":
+            CFG["use_cache"] = not CFG["use_cache"]
+        elif a != "status":
+            fail(t("unknown"))
+        cfg_save()
+        print("Cache: %s" % ("ON" if CFG["use_cache"] else "OFF"))
+        return
+    if which.lower().startswith("thermal"):
+        w = which.lower().split()
+        a = w[1] if len(w) == 2 else ""
+        if a == "list":
+            print("\n".join(THERMAL_OPTIONS))
+            return
+        if a in ("on", "off"):
+            CFG["thermal_wait"] = (a == "on")
+        elif a == "toggle":
+            CFG["thermal_wait"] = not CFG["thermal_wait"]
+        elif a != "status":
+            fail(t("unknown"))
+        cfg_save()
+        print("Thermal warning: %s" % ("ON" if CFG["thermal_wait"] else "OFF"))
         return
     if which in ("on", "off", "toggle"):
         CFG["haptics"] = (which == "on") or (which == "toggle" and not CFG["haptics"])
@@ -506,7 +541,7 @@ def cmd_haptics(which):
         hap_sync()
     elif which in ("auto", "core", "system"):
         CFG["haptic_mode"] = which
-        CFG["haptics"] = True  # elegir un modo tambien activa la vibracion
+        CFG["haptics"] = True
         cfg_save()
         hap_sync()
     elif which != "status":
@@ -514,30 +549,85 @@ def cmd_haptics(which):
     print("Haptics: %s | mode: %s" % ("ON" if CFG["haptics"] else "OFF", MODE_OVERRIDE or CFG["haptic_mode"]))
 
 
-# --- Progreso -------------------------------------------------------------------------------
-# Reglas (leidas en el source de a-Shell, ExecuteLongCommandIntent/ProgressCommand):
-#  * `progress` SOLO funciona desde el hilo principal: los hilos nuevos de Python no tienen el
-#    contexto de la sesion del intent y la llamada se ignora en silencio.
-#  * iOS vigila las unidades (completedUnitCount). Un texto suelto NO cuenta como avance, asi que
-#    el latido sube 1 unidad (de TOTAL) en cada tick.
-# Por eso el trabajo pesado corre en un hilo y el hilo principal solo espera y reporta (run_bg).
+# --- Settings menu (generated here; the shortcut only shows the lines and sends back the choice) ---
+ONOFF = ("on", "off")
+
+
+def _bool(key):
+    return (lambda: "on" if CFG[key] else "off"), (lambda v: CFG.__setitem__(key, v == "on"))
+
+
+def _get_haptics():
+    return CFG["haptic_mode"] if CFG["haptics"] else "off"
+
+
+def _set_haptics(v):
+    if v == "off":
+        CFG["haptics"] = False
+    else:
+        CFG["haptic_mode"], CFG["haptics"] = v, True
+
+
+# (key, (label en, label es), options, getter, setter). The order here is the order in the menu.
+SETTINGS = (
+    ("haptics", ("Haptics", "Vibracion"), ("auto", "core", "system", "off"), _get_haptics, _set_haptics),
+    ("thermal_wait", ("Thermal warning", "Aviso termico"), ONOFF) + _bool("thermal_wait"),
+    ("use_cache", ("Cache", "Cache"), ONOFF) + _bool("use_cache"),
+    ("keep_hdr", ("Keep HDR", "Mantener HDR"), ONOFF) + _bool("keep_hdr"),
+    ("check_space", ("Space check", "Revisar espacio"), ONOFF) + _bool("check_space"),
+    ("lang", ("Language", "Idioma"), ("auto", "en", "es"), lambda: CFG["lang"], lambda v: CFG.__setitem__("lang", v)),
+)
+
+
+def cmd_settings(sel="", opt=""):
+    global LANG
+    L = lambda: 1 if LANG == "es" else 0
+    if not sel:
+        print("\n".join("%02d %s: %s" % (i, r[1][L()], r[3]()) for i, r in enumerate(SETTINGS, 1)))
+        return
+    n = pick_num(sel)
+    if not 1 <= n <= len(SETTINGS):
+        fail(t("badsel"))
+    key, label, opts, get, setv = SETTINGS[n - 1]
+    if not opt:
+        cur = get()
+        print("\n".join("%02d %s%s" % (i, o, " \u2714\ufe0e" if o == cur else "") for i, o in enumerate(opts, 1)))
+        return
+    m = pick_num(opt)
+    if not 1 <= m <= len(opts):
+        fail(t("badsel"))
+    setv(opts[m - 1])
+    cfg_save()
+    if key == "lang" and CFG["lang"] in ("en", "es"):
+        LANG = CFG["lang"]
+    if key == "haptics":
+        hap_sync()
+    print("%s: %s" % (label[L()], get()))
+
+
+# --- Progress -------------------------------------------------------------------------------
+# Rules (read in the a-Shell source, ExecuteLongCommandIntent/ProgressCommand):
+#  * `progress` ONLY works from the main thread: new Python threads do not have the intent
+#    session context and the call is silently ignored.
+#  * iOS watches the units (completedUnitCount). Loose text does NOT count as progress, so
+#    the heartbeat raises 1 unit (out of TOTAL) on each tick.
+# That is why the heavy work runs in a thread and the main thread only waits and reports (run_bg).
 TOTAL = 10000
-# Glifos de texto (no emoji) para el subtitulo del Live Activity
 G_SCAN, G_DOWN, G_CONV, G_PROC, G_TIME, G_DONE = "\u2315", "\u21a7", "\u21bb", "\u2699\ufe0e", "\u25f7", "\u2714\ufe0e"
 _u = [0]
-# fases (unidades): analizar 0-500, descargar 500-8500, procesar 8500-9900
+# phases (units): analyze 0-500, download 500-8500, process 8500-9900
 U_EXTRACT = (0, 500)
 U_DOWNLOAD = (500, 8500)
 U_PROCESS = (8500, 9900)
 
 
 def clean(text):
-    """Quita metacaracteres de shell: el texto viaja como argumento de `progress`."""
+    """Strips shell metacharacters: the text travels as an argument of `progress`."""
     return re.sub(r"[;|&<>$`\"'\\()*?~#!{}\[\]]", "", text or "").strip()
 
 
 def report(target, text="", bump=False):
-    """Solo desde el hilo principal. Las unidades nunca bajan; con bump siempre suben al menos 1."""
+    """Main thread only. The units never go down; with bump they always go up by at least 1."""
     u = max(int(target), _u[0] + (1 if bump else 0))
     u = min(u, TOTAL - 1)
     _u[0] = max(u, _u[0])
@@ -570,30 +660,30 @@ def set_title(name="Viddya"):
 
 
 def run_bg(fn, label, span=(0, 0), frac_fn=None, every=1.5, on_beat=None):
-    """Ejecuta fn() en un hilo; el hilo principal late (progress) hasta que termina.
-    frac_fn() -> 0..1 (o None) lee el avance real que el hilo de trabajo va dejando."""
+    """Runs fn() in a thread; the main thread beats (progress) until it finishes.
+    frac_fn() -> 0..1 (or None) reads the real progress the worker thread keeps leaving."""
     box = {}
 
     def work():
         try:
             box["r"] = fn()
-        except BaseException as e:  # se relanza en el hilo principal
+        except BaseException as e:  # re-raised in the main thread
             box["e"] = e
 
     t = threading.Thread(target=work, daemon=True)
     t.start()
     t0 = time.time()
     lo, hi = span
-    lab = lambda: label() if callable(label) else label  # la etiqueta puede cambiar (pista 1/n, 2/n...)
+    lab = lambda: label() if callable(label) else label
     report(lo, lab(), bump=True)
     while t.is_alive():
         t.join(every)
         if on_beat:
             try:
-                on_beat()  # hilo principal: vibraciones, etc.
+                on_beat()
             except Exception:
                 pass
-        if not t.is_alive():  # termino: no se hace un reporte mas (cada `progress` es una llamada lenta)
+        if not t.is_alive():  # it finished: no further report is made (each `progress` is a slow call)
             break
         fr = None
         try:
@@ -608,8 +698,8 @@ def run_bg(fn, label, span=(0, 0), frac_fn=None, every=1.5, on_beat=None):
 
 
 def fail(msg):
-    # El intent descarta la salida si el comando termina con codigo != 0, asi que el error se
-    # imprime y se sale con 0 (el atajo se ejecuta con "Continue After Error").
+    # The intent discards the output if the command ends with a code != 0, so the error is
+    # printed and the script exits with 0 (the shortcut runs with "Continue After Error").
     print("VIDDYA_ERROR: %s" % str(msg)[:400])
     set_title()
     finish("\u2716\ufe0e " + str(msg)[:120])
@@ -618,7 +708,7 @@ def fail(msg):
 
 
 class _Quiet(object):
-    """Logger mudo: yt-dlp escribe avisos/reintentos en stderr y el intent los mezcla con la salida."""
+    """Mute logger: yt-dlp writes warnings/retries to stderr and the intent mixes them into the output."""
     def debug(self, m): pass
     def info(self, m): pass
     def warning(self, m): pass
@@ -633,7 +723,7 @@ def yopts(**kw):
 
 
 def _site_dirs():
-    """Carpetas donde pip puede haber dejado el paquete (a-Shell usa ~/Library/lib/python3.x/site-packages)."""
+    """Folders where pip may have left the package (a-Shell uses ~/Library/lib/python3.x/site-packages)."""
     import site
     c = []
     try:
@@ -651,7 +741,6 @@ def _site_dirs():
 
 
 def need(mod, pkg):
-    """Devuelve el modulo; si falta lo instala con pip (en silencio) y lo vuelve a importar."""
     import importlib
     try:
         return importlib.import_module(mod)
@@ -686,8 +775,13 @@ def v_present(f):
         return False
     if vc:
         return True
-    # codec desconocido (None): es video si trae dimensiones (tipico de HLS/MP4 directo de muchos sitios)
-    return bool(vheight(f) or f.get("width")) and f.get("ext") != "mhtml"
+    # unknown codec (None): it is video if it has dimensions (typical of HLS/direct MP4 on many sites)
+    if vheight(f) or f.get("width"):
+        return f.get("ext") != "mhtml"
+    # nothing known at all (yt-dlp shows "unknown", e.g. Facebook sd/hd): a video file with audio included,
+    # unless it says it is audio
+    txt = ("%s %s" % (f.get("resolution") or "", f.get("format_note") or "")).lower()
+    return f.get("acodec") is None and f.get("ext") in ("mp4", "m4v", "mov", "webm", "mkv", "flv", "3gp") and "audio" not in txt
 
 
 def a_present(f):
@@ -696,7 +790,7 @@ def a_present(f):
         return False
     if ac:
         return True
-    # audio desconocido: si tampoco se conoce el video, es audio solo o video con audio incluido
+    # unknown audio: if the video is not known either, it is audio only or video with audio included
     return f.get("vcodec") is None and f.get("ext") != "mhtml"
 def v_ok(f): return has(f.get("vcodec"), V_OK) and f.get("ext") in ("mp4", "m4v", "mov")
 def a_ok(f): return has(f.get("acodec"), A_OK) and f.get("ext") in ("m4a", "mp4", "mp3", "m4v", "mov")
@@ -723,7 +817,7 @@ def fam(f):
 
 
 def vheight(f):
-    """alto del formato: height, o deducido de resolution (1280x720) / format_note (720p)."""
+    """height of the format: height, or deduced from resolution (1280x720) / format_note (720p)."""
     h = f.get("height")
     if h:
         return int(h)
@@ -738,27 +832,27 @@ def build_list(info):
     dur = info.get("duration")
     fmts = info.get("formats") or []
     items = []
-    # --- video: TODOS los formatos detectados (sin agrupar; solo se omiten ids repetidos) ---
     rows, seen = [], set()
+    fmts = list(reversed(fmts))  # yt-dlp sorts worst -> best: the list goes best -> worst, in yt-dlp's own order
     for f in fmts:
         h = vheight(f)
-        if not v_present(f) or not h or f.get("format_id") in seen:
+        if not v_present(f) or f.get("format_id") in seen:
             continue
         seen.add(f.get("format_id"))
         muxed = a_present(f)
         ok = v_ok(f) and (a_ok(f) if muxed else True)
         rows.append((f, h, muxed, ok))
-    rows.sort(key=lambda r: (-r[1], -int(r[0].get("fps") or 30), 0 if r[3] else 1, fam(r[0])[1], -(r[0].get("tbr") or 0)))
     for f, h, muxed, ok in rows:
         fps = int(f.get("fps") or 30)
+        if h and f.get("width"):
+            h = min(h, int(f["width"]))  # vertical video: yt-dlp's resolution is the smaller side (720x1280 = 720p)
         proto = str(f.get("protocol") or "")
         tag = " hls" if "m3u8" in proto else (" dash" if "dash" in proto else "")
         tbr = f.get("tbr") or f.get("vbr")
         items.append(dict(kind="m" if muxed else "v", fid=f["format_id"], ok=ok, height=h,
-                          label="%dp%s %s %s%s%s%s %s" % (h, str(fps) if fps > 30 else "", fam(f)[0],
+                          label="%s%s %s %s%s%s%s %s" % (("%dp" % h) if h else f.get("format_id"), str(fps) if fps > 30 else "", fam(f)[0],
                                                           f.get("ext", ""), " +audio" if muxed else "", tag,
                                                           (" %dk" % tbr) if tbr else "", mb(size_of(f, dur)))))
-    # --- audio: todos (uno por codec/contenedor, el de mayor bitrate) ---
     abest = {}
     for f in fmts:
         if not a_present(f) or v_present(f):
@@ -766,20 +860,23 @@ def build_list(info):
         key = ((f.get("acodec") or "?")[:4], f.get("ext"), int(f.get("abr") or 0))
         if key not in abest or (f.get("abr") or 0) > (abest[key].get("abr") or 0):
             abest[key] = f
-    for f in sorted(abest.values(), key=lambda f: (0 if a_ok(f) else 1, -(f.get("abr") or 0))):
+    for f in abest.values():  # dict keeps insertion order = yt-dlp order (best first)
         ok = a_ok(f)
         items.append(dict(kind="a", fid=f["format_id"], ok=ok,
                           label="%s %s %s %dk%s" % (t("audio"), (f.get("acodec") or "?").split(".")[0], f.get("ext"), f.get("abr") or 0,
                                                        "" if ok else " \u2192 m4a")))
-    lines = []
-    for i, it in enumerate(items, 1):
-        it["idx"] = i
-        lines.append("%02d %s %s" % (i, OK if it["ok"] else CONV, it["label"]))
+    lines, used = [], set()
+    for it in items:
+        line = "%s %s" % (OK if it["ok"] else CONV, it["label"])
+        if line in used:  # same text twice: tell them apart with the format id
+            line += " [%s]" % it["fid"]
+        used.add(line)
+        it["line"] = line
+        lines.append(line)
     return items, lines
 
 
 def audio_by_lang(fmts):
-    """mejor audio por idioma -> {codigo: formato}; prefiere compatible y mayor bitrate."""
     out = {}
     for f in fmts:
         if not a_present(f) or v_present(f):
@@ -798,12 +895,11 @@ def is_default(f):
     return "default" in n or "original" in n
 
 
-def load_info(url):
-    """info completa guardada por `list` si es de este enlace y reciente; si no, None."""
+def load_info(url, max_age=INFO_MAX_AGE):
     try:
         with open(INFO, encoding="utf-8") as fh:
             d = json.load(fh)
-        if d.get("url") == url and time.time() - d.get("t", 0) < INFO_MAX_AGE:
+        if d.get("url") == url and 0 <= time.time() - d.get("t", 0) < max_age:
             return d["info"]
     except Exception:
         pass
@@ -815,16 +911,32 @@ def load():
         return json.load(fh)
 
 
+def cache_hit(url):
+    """Only with use_cache on: the saved analysis of this exact url, or None (-> normal extraction).
+    Not used when: it is too old, it is another url, it has no formats, or the video is/was live (formats change)."""
+    if not CFG["use_cache"]:
+        return None
+    info = load_info(url, LIST_CACHE_MAX_AGE)
+    if not isinstance(info, dict) or not info.get("formats"):
+        return None
+    if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming", "post_live"):
+        return None
+    return info
+
+
 def cmd_list(url):
     set_title()
     report(0, G_SCAN + " " + t("scan"))
     buzz("scan")
-    yt = get_ydl()
+    info = cache_hit(url)
+    yt = None
+    if info is None:
+        yt = get_ydl()
 
-    def extract():
-        with yt.YoutubeDL(yopts(skip_download=True)) as y:
-            return y.extract_info(url, download=False)
-    info = run_bg(extract, G_SCAN + " " + t("scan"), U_EXTRACT)
+        def extract():
+            with yt.YoutubeDL(yopts(skip_download=True)) as y:
+                return y.extract_info(url, download=False)
+        info = run_bg(extract, G_SCAN + " " + t("scan"), U_EXTRACT)
     items, lines = build_list(info)
     if not lines:
         fail(t("nofmt"))
@@ -833,25 +945,41 @@ def cmd_list(url):
     for code, f in langs.items():
         ldata[code] = dict(fid=f["format_id"], ok=a_ok(f), ext=f.get("ext"), abr=f.get("abr") or 0,
                            default=is_default(f))
-    try:  # guarda la info completa para que `get` no tenga que analizar otra vez
-        with open(INFO, "w", encoding="utf-8") as fh:
-            json.dump(dict(url=url, t=time.time(), info=yt.YoutubeDL.sanitize_info(info)), fh)
-    except Exception:
+    if yt is not None:  # fresh extraction only: a cache hit keeps the original time (links must not live longer)
         try:
-            os.remove(INFO)
-        except OSError:
-            pass
+            with open(INFO, "w", encoding="utf-8") as fh:
+                json.dump(dict(url=url, t=time.time(), info=yt.YoutubeDL.sanitize_info(info)), fh)
+        except Exception:
+            try:
+                os.remove(INFO)
+            except OSError:
+                pass
     json.dump(dict(url=url, title=info.get("title", "video"), id=info.get("id", ""), duration=info.get("duration") or 0,
                    items=items, langs=ldata), open(CACHE, "w", encoding="utf-8"), ensure_ascii=False)
-    print("\n".join(lines))
+    out = list(lines)
+    out.append("---")  # separator: formats above, audio languages below (empty if there are not several)
+    if len(ldata) >= 2:
+        for code, l in sorted(ldata.items(), key=lambda kv: (not kv[1]["default"], kv[0])):
+            out.append("%s %s %s %dk%s" % (code, OK if l["ok"] else CONV, l["ext"], l["abr"],
+                                           " \u2605" if l["default"] else ""))
+    print("\n".join(out))
     buzz("ready", True)
 
 
-def pick(sel):
+def pick_num(sel):
     m = re.match(r"\s*(\d+)", sel or "")
     if not m:
         fail(t("badsel"))
     return int(m.group(1))
+
+
+def pick(sel, items):
+    """index of the chosen item: the shortcut sends back the exact line it was shown."""
+    sel = (sel or "").strip()
+    for i, it in enumerate(items):
+        if it["line"] == sel:
+            return i
+    fail(t("badsel"))
 
 
 def first_token(s):
@@ -861,10 +989,10 @@ def first_token(s):
 
 def cmd_langs(sel, exclude=""):
     d = load()
-    it = d["items"][pick(sel) - 1]
+    it = d["items"][pick(sel, d["items"])]
     if it["kind"] == "m" or len(d["langs"]) < 2:
         return
-    if exclude and it["kind"] == "a":  # solo audio: un unico idioma, sin adicionales
+    if exclude and it["kind"] == "a":
         return
     skip = first_token(exclude)
     order = sorted(d["langs"].items(), key=lambda kv: (not kv[1]["default"], kv[0]))
@@ -875,6 +1003,68 @@ def cmd_langs(sel, exclude=""):
                                   " \u2605" if l["default"] else ""))
 
 
+def free_bytes(path=None):
+    try:
+        sv = os.statvfs(path or BASE)
+        return sv.f_bavail * sv.f_frsize
+    except (OSError, AttributeError):
+        return None
+
+
+def need_bytes(base, streams, dur):
+    """Approximate bytes needed: downloaded tracks + copy or conversion in Downloads/ (~2x) + margin.
+    None if the size of any track is unknown (then nothing is checked)."""
+    fm = dict((str(f.get("format_id")), f) for f in ((base or {}).get("formats") or []))
+    tot = 0
+    for fid, _, _ in streams:
+        f = fm.get(str(fid))
+        sz = size_of(f, dur) if f else None
+        if not sz:
+            return None
+        tot += sz
+    return int(tot * 2 + 100 * 1048576)
+
+
+def thermal_state():
+    """NSProcessInfo.thermalState: 0 nominal | 1 fair | 2 serious | 3 critical. None if it cannot be read.
+    Never raises."""
+    try:
+        import ctypes as c
+        oc = c.CDLL("/usr/lib/libobjc.A.dylib")
+        oc.objc_getClass.restype = c.c_void_p
+        oc.objc_getClass.argtypes = [c.c_char_p]
+        oc.sel_registerName.restype = c.c_void_p
+        oc.sel_registerName.argtypes = [c.c_char_p]
+
+        def send(res, *args):
+            return c.CFUNCTYPE(res, c.c_void_p, c.c_void_p, *args)(("objc_msgSend", oc))
+        pcls = oc.objc_getClass(b"NSProcessInfo")
+        if not pcls:
+            return None
+        pi = send(c.c_void_p)(pcls, oc.sel_registerName(b"processInfo"))
+        if not pi:
+            return None
+        v = int(send(c.c_long)(pi, oc.sel_registerName(b"thermalState")))
+        return v if 0 <= v <= 3 else None
+    except Exception:
+        return None
+
+
+THERMAL_NAMES = ("nominal", "fair", "serious", "critical")
+
+
+def thermal_label(base):
+    """Label for the progress text: adds a warning if the iPhone is hot. It only informs, it never waits or stops."""
+    def lab():
+        if not CFG["thermal_wait"]:
+            return base
+        s = thermal_state()
+        if s is not None and s >= 2:
+            return "%s \u26a0\ufe0e %s %s" % (base, t("cool"), THERMAL_NAMES[s])
+        return base
+    return lab
+
+
 def run_ffmpeg(args, out, tmpdir, dur=0):
     buzz("conv")
     prog = os.path.join(tmpdir, "ff_prog.txt")
@@ -883,9 +1073,9 @@ def run_ffmpeg(args, out, tmpdir, dur=0):
     def frac():
         m = re.findall(r"out_time_us=(\d+)", open(prog).read())
         return min(float(m[-1]) / 1e6 / dur, 1.0) if (m and dur) else None
-    run_bg(lambda: os.system(cmd), G_CONV + " " + t("conv"), U_PROCESS, frac)
+    run_bg(lambda: os.system(cmd), thermal_label(G_CONV + " " + t("conv")), U_PROCESS, frac)
     if not os.path.exists(out) or os.path.getsize(out) == 0:
-        # respaldo: algunas compilaciones de ffmpeg solo funcionan en el hilo principal (sin latido)
+        # fallback: some ffmpeg builds only work in the main thread (no heartbeat)
         report(U_PROCESS[0], G_CONV + " " + t("conv"), bump=True)
         os.system(cmd)
 
@@ -893,13 +1083,13 @@ def run_ffmpeg(args, out, tmpdir, dur=0):
 def q(p): return '"%s"' % p
 
 
-# --- Revision del archivo REAL ya descargado ----------------------------------------------------
-# Cada archivo se describe como dict(fmt, box, v, a, bad, src):
-#   (ademas: bits = profundidad de color, trc = transferencia HDR "smpte2084"/"arib-std-b67" o "", kbps = bitrate del video)
-#   fmt = contenedor ("mp4", "mp3", "mpegts", "matroska,webm"...), box = True si ya es mp4/m4a/mov de verdad,
-#   v / a = codec de video / audio ("" si no hay, "?" si no se sabe), bad = video con formato de pixel que
-#   iOS no reproduce (H.264 de 10 bits, 4:2:2, 4:4:4...), retag = HEVC con etiqueta hev1 (iOS exige hvc1),
-#   src = "file" (leido del archivo) o "meta" (yt-dlp).
+# --- Review of the REAL downloaded file ----------------------------------------------------
+# Each file is described as dict(fmt, box, v, a, bad, src):
+#   (also: bits = color depth, trc = HDR transfer "smpte2084"/"arib-std-b67" or "", kbps = video bitrate)
+#   fmt = container ("mp4", "mp3", "mpegts", "matroska,webm"...), box = True if it is really mp4/m4a/mov,
+#   v / a = video / audio codec ("" if none, "?" if unknown), bad = video with a pixel format that
+#   iOS does not play (10-bit H.264, 4:2:2, 4:4:4...), retag = HEVC with the hev1 tag (iOS requires hvc1),
+#   src = "file" (read from the file) or "meta" (yt-dlp).
 V_NAMES = (("avc", "h264"), ("h264", "h264"), ("hvc", "hevc"), ("hev", "hevc"), ("dvh", "hevc"),
            ("vp09", "vp9"), ("vp9", "vp9"), ("av01", "av1"), ("mp4v", "mpeg4"))
 A_NAMES = (("mp4a", "aac"), ("aac", "aac"), ("mp3", "mp3"), ("alac", "alac"), ("ac-3", "ac3"), ("ac3", "ac3"),
@@ -918,17 +1108,16 @@ def norm(codec, table):
 
 def v_good(x):
     if not CFG["keep_hdr"] and (x.get("bits", 8) > 8 or x.get("trc")):
-        return False                       # sin conservar HDR/10 bits: se convierte a 8 bits
+        return False
     return x["v"] in V_GOOD and not x["bad"]
 
 
 def a_good(x, need=False):
-    """need=True: el archivo debe traer audio (sin audio no es valido); si no, 'sin audio' no hay nada que convertir."""
+    """need=True: the file must have audio (without audio it is not valid); otherwise, with 'no audio' there is nothing to convert."""
     return (x["a"] in A_GOOD) if (x["a"] or need) else True
 
 
 def _boxes(f, a, b):
-    """Cajas ISO-BMFF (mp4/m4a/mov) entre los bytes a y b: (tipo, inicio de datos, fin)."""
     while a + 8 <= b:
         f.seek(a)
         h = f.read(8)
@@ -953,7 +1142,7 @@ def _find(f, a, b, path):
 
 
 def is_bmff(path):
-    """True si el archivo EMPIEZA como un mp4/mov (un .mp4 de HLS puede ser en realidad MPEG-TS)."""
+    """True if the file STARTS as an mp4/mov (an HLS .mp4 may actually be MPEG-TS)."""
     try:
         with open(path, "rb") as f:
             return f.read(8)[4:] in (b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide")
@@ -962,13 +1151,13 @@ def is_bmff(path):
 
 
 def _esds_oti(b):
-    """objectTypeIndication del descriptor esds (0x40 = AAC, 0x69/0x6B = MP3). None si no se puede leer."""
+    """objectTypeIndication of the esds descriptor (0x40 = AAC, 0x69/0x6B = MP3). None if it cannot be read."""
     try:
         i = 4                          # version + flags
         if b[i] != 3:
             return None
         i += 1
-        while b[i] & 128:              # longitud variable del descriptor
+        while b[i] & 128:              # variable-length descriptor size
             i += 1
         i += 1
         fl = b[i + 2]                  # ES_ID (2 bytes) + flags
@@ -987,8 +1176,8 @@ def _esds_oti(b):
 
 
 def run_capture(args, tmp):
-    """Salida (stdout+stderr) de un comando; subprocess y, si no se puede lanzar (comandos internos de a-Shell),
-    os.system redirigido a un archivo. None si falla."""
+    """Output (stdout+stderr) of a command; subprocess and, if it cannot be launched (a-Shell internal commands),
+    os.system redirected to a file. None if it fails."""
     try:
         r = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
         return ((r.stdout or b"") + b"\n" + (r.stderr or b"")).decode("utf-8", "ignore")
@@ -1019,7 +1208,6 @@ COVERS = ("mjpeg", "png", "bmp", "gif", "webp")
 
 
 def probe_ffprobe(path, tmp):
-    """Lectura principal: `ffprobe -of json` (codec, formato de pixel, etiqueta, HDR y bitrate exactos). None si no hay ffprobe."""
     out = run_capture(["ffprobe", "-v", "error", "-show_entries",
                        "stream=index,codec_type,codec_name,codec_tag_string,pix_fmt,bit_rate,color_transfer:stream_disposition=attached_pic:format=format_name",
                        "-of", "json", "file:" + path], tmp)
@@ -1051,7 +1239,6 @@ def probe_ffprobe(path, tmp):
 
 
 def probe_mp4(path):
-    """Lee las cajas del mp4/m4a/mov real (sin ffmpeg ni procesos). None si no es ISO-BMFF o no se pudo leer."""
     if not is_bmff(path):
         return None
     r = dict(fmt="mp4", box=True, v="", a="", bad=False, retag=False, src="file", bits=8, trc="", kbps=None)
@@ -1069,21 +1256,21 @@ def probe_mp4(path):
                     continue
                 f.seek(h[0] + 8)
                 kind = f.read(4)                     # vide / soun
-                f.seek(d[0] + 12)                    # 1.a entrada del stsd: su tipo = el codec
+                f.seek(d[0] + 12)                    # 1st stsd entry: its type = the codec
                 fcc = f.read(4).decode("latin-1")
-                data = f.read(4096)                  # resto de la entrada (avcC / hvcC / esds)
+                data = f.read(4096)                  # rest of the entry (avcC / hvcC / esds)
                 if kind == b"vide" and not r["v"]:
                     r["v"] = norm(fcc, V_NAMES)
                     r["retag"] = fcc == "hev1"
                     i = data.find(b"avcC")
-                    if i >= 0 and r["v"] == "h264":  # perfil High 10 / 4:2:2 / 4:4:4: iOS no los reproduce
+                    if i >= 0 and r["v"] == "h264":  # High 10 profile / 4:2:2 / 4:4:4: iOS does not play them
                         r["bad"] = data[i + 5] in (110, 122, 244, 44)
                         r["bits"] = 10 if data[i + 5] == 110 else 8
                     i = data.find(b"colr")
-                    if i >= 0 and data[i + 4:i + 8] == b"nclx":  # transferencia: 16 = PQ (HDR10), 18 = HLG
+                    if i >= 0 and data[i + 4:i + 8] == b"nclx":  # transfer: 16 = PQ (HDR10), 18 = HLG
                         r["trc"] = {16: "smpte2084", 18: "arib-std-b67"}.get(int.from_bytes(data[i + 10:i + 12], "big"), "")
                     i = data.find(b"hvcC")
-                    if i >= 0 and r["v"] == "hevc":  # solo 4:2:0 de hasta 10 bits
+                    if i >= 0 and r["v"] == "hevc":  # only 4:2:0 up to 10 bits
                         c = data[i + 4:]
                         r["bad"] = (c[16] & 3) != 1 or (c[17] & 7) + 8 > 10
                         r["bits"] = (c[17] & 7) + 8
@@ -1100,7 +1287,6 @@ def probe_mp4(path):
 
 
 def probe_ffmpeg(path, tmp):
-    """Respaldo para mkv/ts/webm/mp3...: `ffmpeg -i` lista los flujos en stderr; se redirige a un archivo y se lee."""
     log = os.path.join(tmp, "probe.txt")
     try:
         os.system("ffmpeg -hide_banner -i %s > %s 2>&1" % (q(path), q(log)))
@@ -1113,7 +1299,7 @@ def probe_ffmpeg(path, tmp):
         return None
     r = dict(fmt=m.group(1), box=m.group(1).startswith("mov,mp4"), v="", a="", bad=False, retag=False, src="file", bits=8, trc="", kbps=None)
     for ln in txt.splitlines():
-        if "Stream #" not in ln or "attached pic" in ln:   # las portadas (mjpeg/png) no son video
+        if "Stream #" not in ln or "attached pic" in ln:   # covers (mjpeg/png) are not video
             continue
         mv, ma = re.search(r" Video: ([\w\-]+)", ln), re.search(r" Audio: ([\w\-]+)", ln)
         if mv and not r["v"]:
@@ -1135,7 +1321,7 @@ def probe_ffmpeg(path, tmp):
 
 
 def meta_desc(path, info):
-    """Ultimo recurso (no se pudo leer el archivo): lo que dijo yt-dlp. Lo desconocido cuenta como 'no compatible'."""
+    """Last resort (the file could not be read): what yt-dlp said. Anything unknown counts as 'not compatible'."""
     ext = info.get("ext")
 
     def one(codec, table, present):
@@ -1149,7 +1335,6 @@ def meta_desc(path, info):
 
 
 def describe(path, info, tmp):
-    """Que es REALMENTE el archivo descargado."""
     if path and os.path.exists(path):
         return probe_ffprobe(path, tmp) or probe_mp4(path) or probe_ffmpeg(path, tmp) or meta_desc(path, info)
     return meta_desc(path or "", info)
@@ -1160,7 +1345,7 @@ _ENC = {}
 
 
 def ffmpeg_encoders(tmp):
-    """Codificadores que trae ESTE ffmpeg (una sola lectura). Vacio si no se pudo leer (entonces se prueban todos)."""
+    """Encoders THIS ffmpeg has (a single read). Empty if it could not be read (then all are tried)."""
     if "have" not in _ENC:
         have = set()
         for ln in (run_capture(["ffmpeg", "-hide_banner", "-encoders"], tmp) or "").splitlines():
@@ -1172,15 +1357,15 @@ def ffmpeg_encoders(tmp):
 
 
 def video_attempts(x, info, size, dur, tmp):
-    """Lista de opciones de video a probar en orden (solo codificadores de este ffmpeg). Conserva 10 bits y HDR (etiquetas BT.2020):
-    HEVC VideoToolbox -> x265 -> kvazaar (solo 8 bits) -> x264 -> H.264 VideoToolbox (estos dos no para HDR ni 10 bits)."""
-    ob = 10 if (x.get("bits", 8) > 8 and CFG["keep_hdr"]) else 8   # Apple reproduce HEVC hasta 10 bits
+    """List of video options to try in order (only encoders of this ffmpeg). Keeps 10 bits and HDR (BT.2020 tags):
+    HEVC VideoToolbox -> x265 -> kvazaar (8 bits only) -> x264 -> H.264 VideoToolbox (these two not for HDR or 10 bits)."""
+    ob = 10 if (x.get("bits", 8) > 8 and CFG["keep_hdr"]) else 8   # Apple plays HEVC up to 10 bits
     pix = "yuv420p10le" if ob == 10 else "yuv420p"
     kb = x.get("kbps") or info.get("tbr") or (size * 8 / 1000.0 / dur if size and dur else 4000)
     kb = int(min(30000, max(500, kb)))
     hdr = HDR_TAGS.get(x.get("trc") or "") if CFG["keep_hdr"] else None
     tags, xp = [], []
-    if not CFG["keep_hdr"] and x.get("trc"):                      # origen HDR a 8 bits: se etiqueta como SDR para que no quede mal marcado
+    if not CFG["keep_hdr"] and x.get("trc"):                      # HDR source to 8 bits: tagged as SDR so it is not marked wrongly
         tags = ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
     if hdr:
         tags = ["-color_primaries", hdr[0], "-color_trc", hdr[1], "-colorspace", hdr[2]]
@@ -1193,27 +1378,26 @@ def video_attempts(x, info, size, dur, tmp):
     kvz = ["-c:v", "libkvazaar", "-kvazaar-params", "qp=22,preset=fast", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"] + tags
     x264 = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p", "-tag:v", "avc1"] + tags
     h264vt = ["-c:v", "h264_videotoolbox", "-b:v", "%dk" % kb, "-allow_sw", "1", "-pix_fmt", "yuv420p", "-tag:v", "avc1"] + tags
-    if not CFG["keep_hdr"]:                                      # solo 8 bits: H.264 primero (el mas compatible)
+    if not CFG["keep_hdr"]:
         sets = [("h264_videotoolbox", h264vt), ("libx264", x264), ("hevc_videotoolbox", vt), ("libx265", x265), ("libkvazaar", kvz)]
     else:
         sets = [("hevc_videotoolbox", vt), ("libx265", x265)]
         if ob == 8:
             sets.append(("libkvazaar", kvz))
-        if not hdr and ob == 8:                                  # HDR o 10 bits a 8 bits sin tone mapping se veria apagado
+        if not hdr and ob == 8:                                  # HDR or 10 bits to 8 bits without tone mapping would look dull
             sets += [("libx264", x264), ("h264_videotoolbox", h264vt)]
     have = ffmpeg_encoders(tmp)
     return [o for n, o in sets if not have or n in have] or [o for n, o in sets]
 
 
 def vargs(x, vo):
-    """Opciones de video: vo=None -> copiar el flujo tal cual (ya compatible); si no, las del codificador elegido."""
+    """Video options: vo=None -> copy the stream as is (already compatible); otherwise, those of the chosen encoder."""
     if vo is None:
-        return ["-c:v", "copy"] + (["-tag:v", "hvc1"] if x["v"] == "hevc" else [])  # iOS exige hvc1 para HEVC
+        return ["-c:v", "copy"] + (["-tag:v", "hvc1"] if x["v"] == "hevc" else [])  # iOS requires hvc1 for HEVC
     return vo
 
 
 def aenc_args(k, copy_it):
-    """Audio de la pista k (None = sin indice, para archivos con el audio ya incluido)."""
     c, b = ("-c:a", "-b:a") if k is None else ("-c:a:%d" % k, "-b:a:%d" % k)
     return [c, "copy"] if copy_it else [c, "aac", b, "192k"]
 
@@ -1222,15 +1406,14 @@ def lang_meta(langs):
     args = []
     for k, c in enumerate(langs):
         iso = ISO3.get(c.split("-")[0].lower(), c.split("-")[0].lower())
-        # iOS reproduce por defecto la pista que coincide con el idioma del sistema (espanol), ignorando "default".
-        # Por eso solo el principal lleva idioma; los extras van como 'und' + titulo con el codigo.
+        # By default iOS plays the track that matches the system language (Spanish), ignoring "default".
+        # That is why only the main one carries a language; the extras go as 'und' + a title with the code.
         args += ["-metadata:s:a:%d" % k, "language=%s" % (iso if k == 0 else "und"),
                  "-metadata:s:a:%d" % k, "title=%s" % c, "-disposition:a:%d" % k, "default" if k == 0 else "0"]
     return args
 
 
 def run_plans(plans, out, tmp, dur):
-    """Prueba cada plan de ffmpeg (args, partes recodificadas) hasta que uno genere el archivo. None si ninguno."""
     for args, parts in plans:
         run_ffmpeg(args, out, tmp, dur)
         if os.path.exists(out) and os.path.getsize(out) > 0:
@@ -1243,10 +1426,10 @@ def run_plans(plans, out, tmp, dur):
 
 
 def assemble(it, files, langs, title, tmp, dur):
-    """Revisa los archivos YA DESCARGADOS y deja el resultado en Descargas/.
-    Compatible de verdad -> copia | solo cambia el contenedor -> reempaqueta | no compatible -> convierte.
-    files = [(ruta, tipo, info)]. Devuelve (salida, como, partes, revisado); como = copy | remux | conv | kept | failed.
-    Si falla la conversion: con un solo archivo se conserva el original (kept); con varios no se borra nada (failed)."""
+    """Checks the ALREADY DOWNLOADED files and leaves the result in Downloads/.
+    Really compatible -> copy | only the container differs -> repackage | not compatible -> convert.
+    files = [(path, kind, info)]. Returns (output, how, parts, checked); how = copy | remux | conv | kept | failed.
+    If the conversion fails: with a single file the original is kept (kept); with several nothing is deleted (failed)."""
     report(U_DOWNLOAD[1], G_SCAN + " " + t("check"), bump=True)
     ds = [describe(p, i, tmp) for p, _, i in files]
     checked = all(x["src"] == "file" for x in ds)
@@ -1254,7 +1437,7 @@ def assemble(it, files, langs, title, tmp, dur):
     x, info0, src0 = ds[0], files[0][2], q(files[0][0])
     audio_only = it["kind"] == "a"
     out = os.path.join(DOWNLOADS, "%s%s.%s" % (title, (" [%s]" % langs[0]) if audio_only and langs else "", "m4a" if audio_only else "mp4"))
-    plans = None  # None = el archivo ya es compatible: solo se copia
+    plans = None
 
     def att():
         try:
@@ -1265,7 +1448,7 @@ def assemble(it, files, langs, title, tmp, dur):
 
     if audio_only:
         good = a_good(x, True)
-        if good and x["fmt"] == "mp3":       # mp3 suelto: compatible tal cual, se conserva como .mp3 (no como .m4a falso)
+        if good and x["fmt"] == "mp3":       # loose mp3: compatible as is, kept as .mp3 (not as a fake .m4a)
             out = out[:-3] + "mp3"
         elif not (good and x["box"]):
             conv = (["-i", src0, "-vn", "-c:a", "aac", "-b:a", "256k", q(out)], [t("audio").lower()])
@@ -1281,7 +1464,7 @@ def assemble(it, files, langs, title, tmp, dur):
             def gen_m():
                 for vo in ([None] if vg else att()):
                     yield plan(vo, ag)
-                if vg or ag:                 # ultimo recurso: recodificar todo
+                if vg or ag:
                     for vo in att():
                         yield plan(vo, False)
             plans = gen_m()
@@ -1301,10 +1484,10 @@ def assemble(it, files, langs, title, tmp, dur):
             return args + lang_meta(langs) + ["-movflags", "+faststart", q(out)], parts
 
         def gen_v():
-            # siempre pasa por ffmpeg (hay que juntar video y audio), pero solo recodifica lo que no es compatible
+            # it always goes through ffmpeg (video and audio must be joined), but only re-encodes what is not compatible
             for vo in ([None] if vg else att()):
                 yield plan(vo, ags)
-            if vg or any(ags):               # ultimo recurso: recodificar todo
+            if vg or any(ags):
                 for vo in att():
                     yield plan(vo, [False] * len(ags))
         plans = gen_v()
@@ -1314,7 +1497,7 @@ def assemble(it, files, langs, title, tmp, dur):
         return out, "copy", [], checked
     parts = run_plans(plans, out, tmp, dur)
     if parts is None:
-        if len(files) == 1:                  # una sola pista: se entrega el original tal cual
+        if len(files) == 1:
             keep = os.path.splitext(out)[0] + os.path.splitext(files[0][0])[1]
             shutil.copyfile(files[0][0], keep)
             return keep, "kept", [], checked
@@ -1324,20 +1507,19 @@ def assemble(it, files, langs, title, tmp, dur):
 
 def cmd_get(sel, main, extras):
     d = load()
-    it = d["items"][pick(sel) - 1]
+    it = d["items"][pick(sel, d["items"])]
     set_title()
     report(0, G_PROC + " " + t("init"))
     yt = get_ydl()
     url = d["url"]
     title = yt.utils.sanitize_filename(d["title"])[:80].replace('"', "").replace("$", "").replace("`", "") or "video"
 
-    # idiomas (principal primero, luego adicionales sin duplicar)
     langs = []
     for tok in [first_token(main)] + [first_token(x) for x in (extras or "").split(",")]:
         if tok and tok in d["langs"] and tok not in langs:
             langs.append(tok)
 
-    streams = []  # (format_id, ok, kind)
+    streams = []
     if it["kind"] == "a":
         if langs:
             l = d["langs"][langs[0]]
@@ -1352,7 +1534,6 @@ def cmd_get(sel, main, extras):
                 for c in langs:
                     streams.append((d["langs"][c]["fid"], d["langs"][c]["ok"], "a"))
             else:
-                # sin idiomas: mejor audio compatible disponible
                 best = None
                 for c, l in d["langs"].items():
                     if best is None or (not best["ok"] and l["ok"]):
@@ -1368,33 +1549,39 @@ def cmd_get(sel, main, extras):
                 shutil.rmtree(old, ignore_errors=True)
         except Exception:
             pass
-    tmp = os.path.join(TMP_DIR, "tmp_%d" % int(time.time()))  # ruta absoluta: ffmpeg corre en otro hilo
+    tmp = os.path.join(TMP_DIR, "tmp_%d" % int(time.time()))  # absolute path: ffmpeg runs in another thread
     os.makedirs(tmp, exist_ok=True)
     files = []
     n = len(streams)
 
-    # Una sola extraccion del video (cada extract_info repite resolver firmas/JS: lento en el iPhone).
-    # Si falla, cada stream vuelve al metodo anterior (extract_info por stream).
+    # A single extraction of the video (each extract_info repeats resolving signatures/JS: slow on the iPhone).
+    # If it fails, each stream goes back to the previous method (extract_info per stream).
     def extract_once():
         with yt.YoutubeDL(yopts(skip_download=True)) as y:
             return y.extract_info(url, download=False)
-    base = load_info(url)  # reutiliza lo que ya analizo `list`
+    base = load_info(url)
     if base is None:
         try:
             base = run_bg(extract_once, G_SCAN + " " + t("scan"), U_EXTRACT)
         except Exception:
             base = None
 
+    if CFG["check_space"]:
+        need, free = need_bytes(base, streams, d.get("duration") or 0), free_bytes()
+        if need and free is not None and free < need:
+            shutil.rmtree(tmp, ignore_errors=True)
+            fail(t("nospace") % (mb(need), mb(free)))
+
     buzz("down")
     st = {"i": 0, "frac": 0.0, "ticked": 0}
 
     def download_all():
-        # Todas las pistas se bajan una tras otra en este mismo hilo: no se espera al contador del
-        # hilo principal entre pistas y no se revisa nada. La revision va despues (assemble).
+        # All the tracks are downloaded one after another in this same thread: the main thread's counter is not
+        # waited for between tracks and nothing is checked. The check comes afterwards (assemble).
         for i, (fid, ok, kind) in enumerate(streams):
             st["i"], st["frac"] = i, 0.0
 
-            def hook(h):  # solo guarda el avance, NO llama a progress
+            def hook(h):
                 if h.get("status") == "downloading":
                     tot = h.get("total_bytes") or h.get("total_bytes_estimate") or 0
                     st["frac"] = ((h.get("downloaded_bytes") or 0) / tot) if tot else st["frac"]
@@ -1413,22 +1600,21 @@ def cmd_get(sel, main, extras):
             path = (info.get("requested_downloads") or [{}])[0].get("filepath") or (glob.glob(os.path.join(tmp, "s%d.*" % i)) or [None])[0]
             files.append((path, kind, info))
 
-    def beat():  # hilo principal: un tic por cada pista terminada (1/n, 2/n...)
+    def beat():
         while st["ticked"] < len(files):
             st["ticked"] += 1
             buzz("tick")
             if st["ticked"] < len(files):
-                time.sleep(.12)  # varios tics seguidos: separados para que no se sientan como uno
+                time.sleep(.12)
 
     run_bg(download_all, lambda: "%s %s %d/%d" % (G_DOWN, t("down"), min(st["i"] + 1, n), n),
            U_DOWNLOAD, lambda: (st["i"] + st["frac"]) / n, on_beat=beat)
     beat()
 
-    # Al terminar la descarga se revisa el archivo REAL y se decide: copiar / reempaquetar / convertir
     out, how, conv_parts, checked = assemble(it, files, langs, title, tmp, d.get("duration") or 0)
     converted = how == "conv"
 
-    if how == "failed":                      # no se borra nada: las pistas descargadas quedan en tmp
+    if how == "failed":                      # nothing is deleted: the downloaded tracks stay in tmp
         fail("%s %s" % (t("convfail"), tmp))
     shutil.rmtree(tmp, ignore_errors=True)
     try:
@@ -1440,7 +1626,7 @@ def cmd_get(sel, main, extras):
     status = {"copy": t("copied"), "remux": t("remuxed"),
               "kept": t("kept"),
               "conv": t("converted") + ((": " + ", ".join(conv_parts)) if conv_parts else "")}[how]
-    if checked and how != "kept":  # si la lista decia "requiere conversion" pero el archivo real ya era compatible, se avisa
+    if checked and how != "kept":
         status = (t("already") if (not it["ok"] and not converted) else t("checked")) + " \u00b7 " + status
     size = "%.1f MB" % (os.path.getsize(out) / 1048576)
     set_title(title)
@@ -1454,7 +1640,7 @@ def cmd_get(sel, main, extras):
 def main():
     global LANG, MODE_OVERRIDE
     a = sys.argv[1:]
-    while len(a) >= 2 and a[0] in ("-l", "--lang", "--haptic"):  # opciones del atajo, en cualquier orden
+    while len(a) >= 2 and a[0] in ("-l", "--lang", "--haptic"):
         if a[0] == "--haptic":
             if a[1].lower() in ("auto", "core", "system"):
                 MODE_OVERRIDE = a[1].lower()
@@ -1465,14 +1651,15 @@ def main():
         LANG = CFG["lang"]
     hap_sync()
     sys.argv[:] = [sys.argv[0]] + a
-    if len(sys.argv) < 3:
+    if len(sys.argv) < 3 and sys.argv[1:] != ["settings"]:
         fail(t("usage"))
     c = sys.argv[1]
     try:
         if c == "list": cmd_list(sys.argv[2])
         elif c == "langs": cmd_langs(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
         elif c == "haptic": cmd_haptic(sys.argv[2])
-        elif c == "haptics": cmd_haptics(sys.argv[2])
+        elif c == "haptics": cmd_haptics(" ".join(sys.argv[2:]))
+        elif c == "settings": cmd_settings(sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3] if len(sys.argv) > 3 else "")
         elif c == "get": cmd_get(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "", sys.argv[4] if len(sys.argv) > 4 else "")
         else:
             fail(t("unknown"))
