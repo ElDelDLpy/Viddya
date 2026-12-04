@@ -51,12 +51,13 @@ except OSError:
 #   thermal_warn : true (default) | false = off | WARNING only: if the iPhone is in thermal state serious/critical, the banner title
 #                  shows "Viddya ⚠︎ Hot serious" at any stage (analyzing, downloading, converting). It never pauses or stops anything.
 #                  Changed from Settings > Thermal warning in the shortcut.
+#   preview_out  : false (default) | true = at the end of `get` prints ONLY {"abs_file_path", "abs_file_title"} (JSON) instead of the 3 lines.
 #   use_cache    : false (default) | true = `list` reuses the last analysis of the SAME url instead of querying the site again
 #                  (only if it is recent, see LIST_CACHE_MAX_AGE, and the video is not a live stream). Without it, every
 #                  `list` queries the site. Also: viddya.py haptics cache on|off|toggle|status|list
 # If the file is missing, corrupt or lacks keys, the default values are used and it is rewritten in full.
 CFG_DEFAULT = {"haptics": True, "haptic_mode": "auto", "lang": "auto", "keep_hdr": True,
-               "check_space": True, "thermal_warn": True, "use_cache": False}
+               "check_space": True, "thermal_warn": True, "use_cache": False, "preview_out": False}
 CFG = dict(CFG_DEFAULT)
 
 
@@ -685,6 +686,7 @@ SETTINGS = (
     ("haptics", ("Haptics", "Vibracion"), ("auto", "core", "system", "off"), _get_haptics, _set_haptics),
     ("thermal_warn", ("Thermal warning", "Aviso termico"), ONOFF) + _bool("thermal_warn"),
     ("use_cache", ("Cache", "Cache"), ONOFF) + _bool("use_cache"),
+    ("preview_out", ("Preview output", "Salida para vista previa"), ONOFF) + _bool("preview_out"),
     ("keep_hdr", ("Keep HDR", "Mantener HDR"), ONOFF) + _bool("keep_hdr"),
     ("check_space", ("Space check", "Revisar espacio"), ONOFF) + _bool("check_space"),
     ("lang", ("Language", "Idioma"), ("auto", "en", "es"), lambda: CFG["lang"], lambda v: CFG.__setitem__("lang", v)),
@@ -1889,9 +1891,12 @@ def cmd_get(sel, main, extras):
     _hot[0] = ""                                     # finished: the warning no longer applies
     set_title("Viddya")
     finish(" \u00b7 ".join([G_DONE + " " + t("done"), size, status] + (["audio: " + ", ".join(langs)] if langs else [])))
-    print("%s %s" % ("\u26a0\ufe0e" if how == "kept" else (CONV if converted else OK), status))
-    print(out)
-    print("%s%s" % (size, (" | audio: " + ", ".join(langs)) if langs else ""))
+    if CFG["preview_out"]:
+        print(json.dumps(dict(abs_file_path=os.path.realpath(out), abs_file_title=os.path.basename(out)), ensure_ascii=False))
+    else:
+        print("%s %s" % ("\u26a0\ufe0e" if how == "kept" else (CONV if converted else OK), status))
+        print(out)
+        print("%s%s" % (size, (" | audio: " + ", ".join(langs)) if langs else ""))
     buzz("done", True)
 
 
