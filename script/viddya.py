@@ -33,7 +33,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.0.3"
+VERSION = "0.0.4"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -116,7 +116,7 @@ cfg_load()
 OK = "\u2713"
 UNK = OK + "?"
 CONV = "\u21bb"
-G_AUTHOR, G_TITLE, G_FREE = "\u25c9", "\u25b6\ufe0e", "\u26c1"  # menu title: author, title, free space
+G_AUTHOR, G_TITLE, G_FREE = "\u25ce", "\u25b7", "\u26c1"  # menu title: author, title, free space
 CACHE = os.path.join(CACHE_DIR, "Viddya_cache.json")
 INFO = os.path.join(CACHE_DIR, "Viddya_info.json")
 INFO_MAX_AGE = 600  # seconds; after that the links may have expired and the video is analyzed again
@@ -784,7 +784,7 @@ def cmd_settings(sel="", opt=""):
 #    the heartbeat raises 1 unit (out of TOTAL) on each tick.
 # That is why the heavy work runs in a thread and the main thread only waits and reports (run_bg).
 TOTAL = 10000
-G_SCAN, G_DOWN, G_CONV, G_PROC, G_TIME, G_DONE = "\u2315", "\u21a7", "\u21bb", "\u2699\ufe0e", "\u25f7", "\u2713"
+G_SCAN, G_DOWN, G_CONV, G_PROC, G_TIME, G_DONE = "\u2315", "\u2913", "\u21bb", "\u2699\ufe0e", "\u25f7", "\u2713"
 _u = [0]
 # phases (units): analyze 0-500, download 500-8500, process 8500-9900
 U_EXTRACT = (0, 500)
