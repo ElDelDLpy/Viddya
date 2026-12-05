@@ -21,9 +21,11 @@
 # The list is built BEFORE downloading, only from what yt-dlp says, and it is sometimes wrong. That is why, when
 # each download finishes, the REAL FILE IS CHECKED (container, codecs, pixel format) and only then is it decided:
 # compatible -> copied | only the container differs -> repackaged | not compatible -> converted.
-# viddya-version: 0.0.1
+# viddya-version: 0.0.2
 #   python3 ~/Documents/Viddya/viddya.py version  -> prints the version
 #   python3 ~/Documents/Viddya/viddya.py update   -> updates pip and yt-dlp right now and prints their versions
+#   URL for `list` and the 3 arguments of `get`: the shortcut sends them as "b64:" + Base64 (so quotes, $ or ` coming from the
+#                   site never reach the shell as such); without the "b64:" prefix they are used as is (older shortcuts).
 import sys, os, re, json, glob, shutil, time, copy, threading, subprocess, atexit, unicodedata
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -32,7 +34,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.0.1"
+VERSION = "0.0.2"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -1199,7 +1201,24 @@ def cache_hit(url):
     return info
 
 
+GET_END = "\u00a7"   # marker (§) the shortcut puts at the end of each `get` argument before encoding it
+
+
+def decode_arg(s, end=""):
+    """Argument sent by the shortcut: "b64:" + Base64 of the text, or the plain text (older shortcuts).
+    end = marker the shortcut adds at the end of the text before encoding (so Base64 never gets an empty text); it is removed."""
+    s = (s or "").strip()
+    if s.startswith("b64:"):
+        import base64
+        s = base64.b64decode(s[4:]).decode("utf-8")
+        if end and s.endswith(end):
+            s = s[:-len(end)]
+        return s.strip()
+    return s
+
+
 def cmd_list(url):
+    url = decode_arg(url)
     set_title()
     report(0, G_SCAN + " " + t("scan"))
     buzz("scan")
@@ -2049,7 +2068,8 @@ def main():
         elif c == "haptic": cmd_haptic(sys.argv[2])
         elif c == "haptics": cmd_haptics(" ".join(sys.argv[2:]))
         elif c == "settings": cmd_settings(sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3] if len(sys.argv) > 3 else "")
-        elif c == "get": cmd_get(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "", sys.argv[4] if len(sys.argv) > 4 else "")
+        elif c == "get": cmd_get(decode_arg(sys.argv[2], GET_END), decode_arg(sys.argv[3], GET_END) if len(sys.argv) > 3 else "",
+                                 decode_arg(sys.argv[4], GET_END) if len(sys.argv) > 4 else "")
         else:
             fail(t("unknown"))
     except SystemExit:
