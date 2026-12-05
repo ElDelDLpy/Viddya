@@ -51,7 +51,13 @@ except OSError:
 #                 | "system" (system haptics only) -- also: viddya.py haptics auto|core|system
 #   lang     : "auto" (uses the shortcut's -l) | "en" | "es"
 #   keep_hdr : true = keeps 10 bits and HDR when converting | false = always converts to 8 bits (no tone mapping)
-#   check_space  : true = before downloading, checks that there is free space (if it does not fit, it warns and does not download)
+#   author_mode  : "both" (default: "Name, @user") | "name" (profile name) | "handle" (@username, falls back to the name) | "off" (hides the author line) -- only the format menu title
+#   metadata     : what is written inside the file:
+#                  "off" = nothing | "basic" = title, author and source link (comment)
+#                  | "author" = basic + @user as a second author ("Name, @user")
+#                  | "extra" = basic + hidden tags Files does not show (composer = @user, date, description = original caption)
+#                  | "all" (default) = author + extra
+#   show_free    : true = shows the free space (GB) as the last line of the format menu title | false = hides it
 #   thermal_warn : true (default) | false = off | WARNING only: if the iPhone is in thermal state serious/critical, the banner title
 #                  shows "Viddya ⚠︎ Hot serious" at any stage (analyzing, downloading, converting). It never pauses or stops anything.
 #                  Changed from Settings > Thermal warning in the shortcut.
@@ -66,7 +72,7 @@ except OSError:
 #                  `list` queries the site. Also: viddya.py haptics cache on|off|toggle|status|list
 # If the file is missing, corrupt or lacks keys, the default values are used and it is rewritten in full.
 CFG_DEFAULT = {"haptics": True, "haptic_mode": "auto", "lang": "auto", "keep_hdr": True,
-               "check_space": True, "thermal_warn": True, "use_cache": False, "preview_out": True, "auto_update": True, "codec": "auto"}
+               "author_mode": "both", "metadata": "all", "show_free": True, "thermal_warn": True, "use_cache": False, "preview_out": True, "auto_update": True, "codec": "auto"}
 CFG = dict(CFG_DEFAULT)
 
 
@@ -77,6 +83,10 @@ def cfg_valid(k, v):
         return v in ("auto", "core", "system")
     if k == "codec":
         return v in ("auto", "hevc", "h264")
+    if k == "author_mode":
+        return v in ("name", "handle", "both", "off")
+    if k == "metadata":
+        return v in ("off", "basic", "author", "extra", "all")
     return isinstance(v, bool)
 
 
@@ -143,7 +153,6 @@ TXT = {
     "already": ("already compatible", "ya era compatible"),
     "kept":   ("conversion failed, original kept", "no se pudo convertir, se conservo el original"),
     "convfail": ("could not convert; files kept in", "no se pudo convertir; archivos conservados en"),
-    "nospace": ("not enough free space: need %s, free %s", "no hay espacio suficiente: hacen falta %s y quedan %s"),
     "hot":    ("Hot", "Caliente"),
     "freegb": ("%s GB free", "%s GB libres"),
 }
@@ -193,8 +202,17 @@ def safe_title(raw, maxlen=FILE_MAX, ell=False, maxbytes=FILE_MAX_BYTES):
 
 def list_head(info):
     """Title of the format list for the shortcut: safe, short author (if any) and, on the next line, the original title."""
-    author = pick_author(info)
-    head = safe_title(author, HEAD_AUTHOR_MAX, True) if any(ch.isalnum() for ch in author) else ""
+    mode, name, hd = CFG["author_mode"], pick_author(info), pick_handle(info)
+    nm = safe_title(name, HEAD_AUTHOR_MAX, True) if any(ch.isalnum() for ch in name) else ""
+    hh = ("@" + safe_title(hd, 20, True)) if any(ch.isalnum() for ch in hd) else ""
+    if mode == "off":
+        head = ""
+    elif mode == "handle":
+        head = hh or nm
+    elif mode == "both" and nm and hh and hd.lower() != name.lower():
+        head = nm + ", " + hh
+    else:
+        head = nm
     title = safe_title(info.get("title"), HEAD_TITLE_MAX, True)
     return (G_AUTHOR + " " + head + "\n" + G_TITLE + " " + title) if head else (G_TITLE + " " + title)
 
@@ -223,6 +241,16 @@ def pick_author(info):
     return ""
 
 
+def pick_handle(info):
+    """@username of the author if the site gives one (not a numeric id); "" otherwise."""
+    if isinstance(info, dict):
+        for k in ("uploader_id", "channel", "uploader"):
+            v = str(info.get(k) or "").strip().lstrip("@")
+            if v and not v.isdigit() and " " not in v:
+                return v
+    return ""
+
+
 def meta_text(s, maxlen=250):
     """Text for a metadata value written on the command line: no control characters and nothing the shell could interpret."""
     s = unicodedata.normalize("NFC", str(s or ""))
@@ -234,13 +262,28 @@ def meta_text(s, maxlen=250):
 
 
 def meta_args(meta):
-    """ffmpeg -metadata options: original title, author (artist + album artist) and source page."""
-    if not meta:
+    """ffmpeg -metadata options: original title, author (artist + album artist) and source page (comment).
+    CFG["metadata"]: "off" = nothing | "basic" = the above | "author" = + @user as a second author | "extra" = + hidden tags
+    Files does not show (composer = @user, date, description = original caption) | "all" = author + extra."""
+    if not meta or CFG["metadata"] == "off":
         return []
+    name, hd, mode = meta.get("author") or "", meta.get("handle") or "", CFG["metadata"]
+    new_hd = bool(hd) and hd.lower() != name.lower()  # a username different from the name
+    as_author = new_hd and mode in ("author", "all")
+    artist = (("%s, @%s" % (name, hd)) if name else "@" + hd) if as_author else name
+    pairs = [("title", meta.get("title")), ("artist", artist), ("album_artist", name), ("comment", meta.get("url"))]
+    if mode in ("extra", "all"):
+        if new_hd:
+            pairs.append(("composer", "@" + hd))
+        dt = str(meta.get("date") or "")
+        if re.fullmatch(r"\d{8}", dt):
+            pairs.append(("date", "%s-%s-%s" % (dt[:4], dt[4:6], dt[6:])))
+        desc = meta_text(meta.get("desc"), 1000)
+        if desc and desc != meta_text(meta.get("title")):
+            pairs.append(("description", desc))
     out = []
-    for key, val in (("title", meta.get("title")), ("artist", meta.get("author")),
-                     ("album_artist", meta.get("author")), ("comment", meta.get("url"))):
-        val = meta_text(val)
+    for key, val in pairs:
+        val = val if key == "description" else meta_text(val)
         if val:
             out += ["-metadata", q("%s=%s" % (key, val))]
     return out
@@ -694,6 +737,7 @@ def _set_haptics(v):
 
 # (key, (label en, label es), options, getter, setter). The order here is the order in the menu.
 SETTINGS = (
+    ("lang", ("Language", "Idioma"), ("auto", "en", "es"), lambda: CFG["lang"], lambda v: CFG.__setitem__("lang", v)),
     ("haptics", ("Haptics", "Vibracion"), ("auto", "core", "system", "off"), _get_haptics, _set_haptics),
     ("thermal_warn", ("Thermal warning", "Aviso termico"), ONOFF) + _bool("thermal_warn"),
     ("use_cache", ("Cache", "Cache"), ONOFF) + _bool("use_cache"),
@@ -701,8 +745,9 @@ SETTINGS = (
     ("auto_update", ("Weekly updates", "Actualizacion semanal"), ONOFF) + _bool("auto_update"),
     ("codec", ("Video codec", "Codec de video"), ("auto", "hevc", "h264"), lambda: CFG["codec"], lambda v: CFG.__setitem__("codec", v)),
     ("keep_hdr", ("Keep HDR", "Mantener HDR"), ONOFF) + _bool("keep_hdr"),
-    ("check_space", ("Space check", "Revisar espacio"), ONOFF) + _bool("check_space"),
-    ("lang", ("Language", "Idioma"), ("auto", "en", "es"), lambda: CFG["lang"], lambda v: CFG.__setitem__("lang", v)),
+    ("author_mode", ("Author in list", "Autor en lista"), ("name", "handle", "both", "off"), lambda: CFG["author_mode"], lambda v: CFG.__setitem__("author_mode", v)),
+    ("metadata", ("Metadata", "Metadatos"), ("off", "basic", "author", "extra", "all"), lambda: CFG["metadata"], lambda v: CFG.__setitem__("metadata", v)),
+    ("show_free", ("Show free space", "Mostrar espacio libre"), ONOFF) + _bool("show_free"),
 )
 
 
@@ -1250,7 +1295,8 @@ def cmd_list(url):
             except OSError:
                 pass
     json.dump(dict(url=url, title=info.get("title") or "video", id=info.get("id", ""), duration=info.get("duration") or 0,
-                   author=pick_author(info), page=info.get("webpage_url") or url,
+                   author=pick_author(info), handle=pick_handle(info), page=info.get("webpage_url") or url,
+                   date=info.get("upload_date") or "", desc=meta_text(info.get("description"), 1000),
                    items=items, langs=ldata), open(CACHE, "w", encoding="utf-8"), ensure_ascii=False)
     out = list(lines)
     out.append("---")  # separator: formats above, audio languages below (empty if there are not several)
@@ -1258,7 +1304,7 @@ def cmd_list(url):
         for code, l in sorted(ldata.items(), key=lambda kv: (not kv[1]["default"], kv[0])):
             out.append("%s %s %s %dk%s" % (code, OK if l["ok"] else CONV, l["ext"], l["abr"],
                                            " \u2605" if l["default"] else ""))
-    fb = free_bytes()
+    fb = free_bytes() if CFG["show_free"] else None
     head = list_head(info) + (("\n" + G_FREE + " " + t("freegb") % ("%.1f" % (fb / 1e9))) if fb else "")  # free space (GB, like iOS) as the last line of the menu title
     out.append("===" + head)  # last line: author + original title for the shortcut's menus ("=" never appears in a safe text)
     print("\n".join(out))
@@ -1308,24 +1354,6 @@ def free_bytes(path=None):
         return sv.f_bavail * sv.f_frsize
     except (OSError, AttributeError):
         return None
-
-
-def need_bytes(base, streams, dur):
-    """Approximate bytes needed: downloaded tracks + copy or conversion in Downloads/ (~2x) + margin.
-    None if the size of any track is unknown (then nothing is checked)."""
-    fm = dict((str(f.get("format_id")), f) for f in ((base or {}).get("formats") or []))
-    tot = 0
-    for fid, _, kind in streams:
-        f = fm.get(str(fid))
-        sz = size_of(f, dur) if f else None
-        if not sz:
-            if f is None and kind == "a":
-                continue  # fallback audio is a yt-dlp selector, not a format_id: no declared size; the margin covers it
-            return None
-        tot += sz
-    if not tot:
-        return None
-    return int(tot * 2 + 100 * 1048576)
 
 
 def thermal_state():
@@ -1947,12 +1975,6 @@ def cmd_get(sel, main, extras):
         except Exception:
             base = None
 
-    if CFG["check_space"]:
-        need, free = need_bytes(base, streams, d.get("duration") or 0), free_bytes()
-        if need and free is not None and free < need:
-            shutil.rmtree(tmp, ignore_errors=True)
-            fail(t("nospace") % (mb(need), mb(free)))
-
     buzz("down")
     st = {"i": 0, "frac": 0.0, "ticked": 0, "sp": None, "ts": 0.0, "last": (0.0, 0)}
 
@@ -2008,6 +2030,9 @@ def cmd_get(sel, main, extras):
     beat()
 
     meta = dict(title=d["title"], author=d.get("author") or pick_author(base) or pick_author(files[0][2]),
+                handle=d.get("handle") or pick_handle(base) or pick_handle(files[0][2]),
+                date=d.get("date") or (base or {}).get("upload_date") or "",
+                desc=d.get("desc") or meta_text((base or {}).get("description"), 1000),
                 url=(base or {}).get("webpage_url") or d.get("page") or url)
     out, how, conv_parts, checked = assemble(it, files, langs, title, tmp, d.get("duration") or 0, meta)
     converted = how == "conv"
