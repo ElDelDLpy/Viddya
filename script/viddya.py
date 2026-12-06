@@ -21,7 +21,7 @@
 # The list is built BEFORE downloading, only from what yt-dlp says, and it is sometimes wrong. That is why, when
 # each download finishes, the REAL FILE IS CHECKED (container, codecs, pixel format) and only then is it decided:
 # compatible -> copied | only the container differs -> repackaged | not compatible -> converted.
-#   python3 ~/Documents/Viddya/viddya.py info     -> free space (iOS figure and statvfs) and memory available
+#   python3 ~/Documents/Viddya/viddya.py info     -> free space (iOS figure and statvfs), memory available, device model/RAM and hardware decoders
 #   python3 ~/Documents/Viddya/viddya.py version  -> prints the version
 #   python3 ~/Documents/Viddya/viddya.py update   -> updates pip and yt-dlp right now and prints their versions
 #   URL for `list` and the 3 arguments of `get`: the shortcut sends them as "b64:" + Base64 (so quotes, $ or ` coming from the
@@ -814,8 +814,10 @@ U_PROCESS = (8500, 9900)
 
 
 def clean(text):
-    """Strips shell metacharacters: the text travels as an argument of `progress`."""
-    return re.sub(r"[;|&<>$`\"'\\()*?~#!{}\[\]]", "", text or "").strip()
+    """Strips shell metacharacters: the text travels as an argument of `progress`. Line breaks and other control characters
+    become spaces: a newline would end the command and run the rest of the text as another one (e.g. a multi-line error)."""
+    text = re.sub(r"[\x00-\x1f\x7f\u2028\u2029]+", " ", str(text or ""))
+    return re.sub(r"\s+", " ", re.sub(r"[;|&<>$`\"'\\()*?~#!{}\[\]]", "", text)).strip()
 
 
 def report(target, text="", bump=False):
@@ -1236,13 +1238,16 @@ def build_list(info):
     return items, lines
 
 
+_LANG_OK = re.compile(r"[A-Za-z0-9]{1,16}(?:[-_.][A-Za-z0-9]{1,16}){0,3}\Z")   # codes like es, es-419, zh-Hans-CN
+
+
 def audio_by_lang(fmts):
     out = {}
     for f in fmts:
         if not a_present(f) or v_present(f):
             continue
-        lang = (f.get("language") or "").strip()
-        if not lang:
+        lang = str(f.get("language") or "").strip()
+        if not lang or not _LANG_OK.match(lang):     # the code goes into file names and ffmpeg arguments: only plain codes
             continue
         rank = (0 if a_ok(f) else 1, -(f.get("abr") or f.get("tbr") or 0))
         if lang not in out or rank < out[lang][0]:
@@ -1455,7 +1460,63 @@ def free_bytes(path=None):
         return None
 
 
-LOW_MEM = 700 * 1048576   # below this much available memory, the heavy software HEVC encoder (x265) is tried last
+LOW_MEM = 700 * 1048576   # fallback (RAM unknown): below this much available memory, the heavy software HEVC encoder (x265) is tried last
+LOW_MEM_PCT = 0.12        # of the device RAM (about 700 MB on a 6 GB iPhone), never below LOW_MEM_MIN
+LOW_MEM_MIN = 400 * 1048576
+
+
+def _sysctl(name, kind):
+    """sysctlbyname through libc: kind "s" = string, "q" = 64-bit integer. None if it cannot be read. Never raises."""
+    try:
+        import ctypes as c
+        libc = c.CDLL(None)
+        n = c.c_size_t(0)
+        if libc.sysctlbyname(name.encode(), None, c.byref(n), None, 0) != 0 or not n.value:
+            return None
+        buf = c.create_string_buffer(n.value)
+        if libc.sysctlbyname(name.encode(), buf, c.byref(n), None, 0) != 0:
+            return None
+        if kind == "s":
+            return buf.value.decode("ascii", "ignore") or None
+        return int.from_bytes(buf.raw[:n.value], "little") or None
+    except Exception:
+        return None
+
+
+def device_model():
+    """Model identifier (hw.machine), e.g. "iPhone14,2". None if unknown."""
+    if "model" not in _sy:
+        _sy["model"] = _sysctl("hw.machine", "s")
+    return _sy["model"]
+
+
+def ram_total():
+    """Physical RAM in bytes (hw.memsize). None if unknown."""
+    if "ram" not in _sy:
+        _sy["ram"] = _sysctl("hw.memsize", "q")
+    return _sy["ram"]
+
+
+def low_mem_limit():
+    """Available memory below which the device counts as "low": LOW_MEM_PCT of its RAM (min LOW_MEM_MIN), or LOW_MEM if the RAM is unknown."""
+    r = ram_total()
+    return max(LOW_MEM_MIN, int(r * LOW_MEM_PCT)) if r else LOW_MEM
+
+
+def hw_decode():
+    """Hardware decoders of this device (VTIsHardwareDecodeSupported): {"h264": bool, "hevc": bool, "av1": bool, "vp9": bool}.
+    A codec that cannot be asked is left out. INFORMATION only: the list marks and the file check do not depend on it. Never raises."""
+    out = {}
+    try:
+        import ctypes as c
+        vt = c.CDLL(_FW % ("VideoToolbox", "VideoToolbox"))
+        f = vt.VTIsHardwareDecodeSupported
+        f.restype, f.argtypes = c.c_bool, [c.c_uint32]
+        for k, cc in (("h264", b"avc1"), ("hevc", b"hvc1"), ("av1", b"av01"), ("vp9", b"vp09")):
+            out[k] = bool(f(int.from_bytes(cc, "big")))
+    except Exception:
+        pass
+    return out
 
 
 def mem_available():
@@ -1472,7 +1533,7 @@ def mem_available():
 
 def mem_low():
     m = mem_available()
-    return m is not None and m < LOW_MEM
+    return m is not None and m < low_mem_limit()
 
 
 def cmd_info():
@@ -1485,6 +1546,10 @@ def cmd_info():
     g = lambda v: ("%.2f GB" % (v / 1e9)) if v else "?"
     print("free (iOS): %s | free (statvfs): %s" % (g(fi), g(ss)))
     print("memory available: %s%s" % (("%d MB" % (m // 1048576)) if m else "?", " (low)" if mem_low() else ""))
+    rt = ram_total()
+    print("device: %s | RAM: %s | low memory below: %d MB" % (device_model() or "?", ("%.1f GB" % (rt / 1073741824)) if rt else "?", low_mem_limit() // 1048576))
+    hd = hw_decode()
+    print("hardware decode: %s" % (" ".join("%s %s" % (k, OK if v else "\u2717") for k, v in hd.items()) if hd else "?"))
     d = device_state(True)
     b = d["bat"]
     bat = ("%d%% (%s)" % (round(b[0] * 100), {1: "unplugged", 2: "charging", 3: "full"}.get(b[1], "?"))) if b else "?"
