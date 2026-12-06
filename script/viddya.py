@@ -37,7 +37,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.0.6"
+VERSION = "0.0.7"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -73,9 +73,16 @@ except OSError:
 #   use_cache    : false (default) | true = `list` reuses the last analysis of the SAME url instead of querying the site again
 #                  (only if it is recent, see LIST_CACHE_MAX_AGE, and the video is not a live stream). Without it, every
 #                  `list` queries the site. Also: viddya.py haptics cache on|off|toggle|status|list
+#   net_warn     : "warn" (default) | "off" | "wifi". Network check (SCNetworkReachability, no permissions needed).
+#                  warn = `list`/`get` stop at once with "no connection" instead of waiting for timeouts, and the banner title shows
+#                  "Cell" while the iPhone is on cellular data. wifi = like warn, and `get` also refuses to download on cellular.
+#                  off = no checks. Changed from Settings > Network warning.
+#   power_warn   : true (default) | false = off | WARNING only (never pauses anything): the banner title shows "Bat NN%" when the
+#                  battery is at 20% or less and unplugged, and "Eco" (Ahorro) when Low Power Mode is on. Settings > Power warning.
 # If the file is missing, corrupt or lacks keys, the default values are used and it is rewritten in full.
 CFG_DEFAULT = {"haptics": True, "haptic_mode": "auto", "lang": "auto", "keep_hdr": True,
-               "author_mode": "both", "metadata": "all", "show_free": True, "thermal_warn": True, "use_cache": False, "preview_out": True, "auto_update": True, "codec": "auto"}
+               "author_mode": "both", "metadata": "all", "show_free": True, "thermal_warn": True, "use_cache": False, "preview_out": True, "auto_update": True, "codec": "auto",
+               "net_warn": "warn", "power_warn": True}
 CFG = dict(CFG_DEFAULT)
 
 
@@ -86,6 +93,8 @@ def cfg_valid(k, v):
         return v in ("auto", "core", "system")
     if k == "codec":
         return v in ("auto", "hevc", "h264")
+    if k == "net_warn":
+        return v in ("warn", "off", "wifi")
     if k == "author_mode":
         return v in ("name", "handle", "both", "off")
     if k == "metadata":
@@ -159,6 +168,11 @@ TXT = {
     "hot":    ("Hot", "Caliente"),
     "freegb": ("%s GB free", "%s GB libres"),
     "nospace": ("not enough space: needs ~%s GB, %s GB free", "no hay espacio: se necesitan ~%s GB, hay %s GB libres"),
+    "offline": ("no connection", "sin conexion"),
+    "wifionly": ("Wi-Fi only: not downloading on cellular data", "solo Wi-Fi: no se descarga con datos moviles"),
+    "bat":    ("Bat", "Bat"),
+    "eco":    ("Eco", "Ahorro"),
+    "cell":   ("Cell", "Datos"),
 }
 
 
@@ -744,6 +758,8 @@ SETTINGS = (
     ("lang", ("Language", "Idioma"), ("auto", "en", "es"), lambda: CFG["lang"], lambda v: CFG.__setitem__("lang", v)),
     ("haptics", ("Haptics", "Vibracion"), ("auto", "core", "system", "off"), _get_haptics, _set_haptics),
     ("thermal_warn", ("Thermal warning", "Aviso termico"), ONOFF) + _bool("thermal_warn"),
+    ("net_warn", ("Network warning", "Aviso de red"), ("warn", "off", "wifi"), lambda: CFG["net_warn"], lambda v: CFG.__setitem__("net_warn", v)),
+    ("power_warn", ("Power warning", "Aviso de energia"), ONOFF) + _bool("power_warn"),
     ("use_cache", ("Cache", "Cache"), ONOFF) + _bool("use_cache"),
     ("preview_out", ("Preview output", "Salida para vista previa"), ONOFF) + _bool("preview_out"),
     ("auto_update", ("Weekly updates", "Actualizacion semanal"), ONOFF) + _bool("auto_update"),
@@ -1289,8 +1305,10 @@ def cmd_list(url):
     set_title()
     report(0, G_SCAN + " " + t("scan"))
     buzz("scan")
-    maybe_update_deps()
     info = cache_hit(url)
+    if info is None:
+        check_online()               # no cached analysis: the site must be queried, so no network = fail now
+    maybe_update_deps()
     yt = None
     if info is None:
         yt = get_ydl()
@@ -1467,6 +1485,10 @@ def cmd_info():
     g = lambda v: ("%.2f GB" % (v / 1e9)) if v else "?"
     print("free (iOS): %s | free (statvfs): %s" % (g(fi), g(ss)))
     print("memory available: %s%s" % (("%d MB" % (m // 1048576)) if m else "?", " (low)" if mem_low() else ""))
+    d = device_state(True)
+    b = d["bat"]
+    bat = ("%d%% (%s)" % (round(b[0] * 100), {1: "unplugged", 2: "charging", 3: "full"}.get(b[1], "?"))) if b else "?"
+    print("network: %s | battery: %s | low power: %s" % (d["net"] or "?", bat, {True: "on", False: "off"}.get(d["low"], "?")))
 
 
 def thermal_state():
@@ -1522,13 +1544,120 @@ def thermal_beat(redraw=True):
         if lvl > _heat[0]:
             buzz("heat" if lvl == 2 else "crit")
         _heat[0] = lvl
-        w = thermal_warn(lvl)
+        w = warn_text(lvl)
         if w != _hot[0]:
             _hot[0] = w
             if redraw:
                 set_title()
     except Exception:
         pass
+
+
+# --- Network, battery and Low Power Mode (all plain ctypes, no blocks, no UIApplication: they work inside the extension) ---
+BAT_WARN = 0.20        # warn at 20% or less, and only if unplugged
+WARN_MAX = 22          # characters of the combined warning in the banner title (it shares the line with the timer)
+_dev = {"t": 0.0, "net": None, "bat": None, "low": None}
+
+
+def net_state():
+    """'ok' (Wi-Fi/ethernet) | 'cell' (cellular data) | 'none' (no route) | None (unknown). Never raises."""
+    try:
+        import ctypes as c
+        sc = c.CDLL(_FW % ("SystemConfiguration", "SystemConfiguration"))
+        sc.SCNetworkReachabilityCreateWithAddress.restype = c.c_void_p
+        sc.SCNetworkReachabilityCreateWithAddress.argtypes = [c.c_void_p, c.c_char_p]
+        sc.SCNetworkReachabilityGetFlags.restype = c.c_bool
+        sc.SCNetworkReachabilityGetFlags.argtypes = [c.c_void_p, c.POINTER(c.c_uint32)]
+        addr = bytes([16, 2]) + bytes(14)                 # struct sockaddr_in 0.0.0.0: "is there any route at all"
+        ref = sc.SCNetworkReachabilityCreateWithAddress(None, addr)
+        fl = c.c_uint32(0)
+        ok = bool(ref) and sc.SCNetworkReachabilityGetFlags(ref, c.byref(fl))
+        if ref:
+            _cf().CFRelease(ref)
+        if not ok:
+            return None
+        if not fl.value & 2:                              # kSCNetworkReachabilityFlagsReachable
+            return "none"
+        return "cell" if fl.value & (1 << 18) else "ok"   # ...IsWWAN
+    except Exception:
+        return None
+
+
+def battery_info():
+    """(level 0..1, state) with state 1 unplugged | 2 charging | 3 full | 0 unknown; None if it cannot be read. Never raises."""
+    try:
+        c, oc, send, sel, has = _objc()
+        c.CDLL(_FW % ("UIKit", "UIKit"))
+        cls = oc.objc_getClass(b"UIDevice")
+        if not (cls and has(cls, "currentDevice")):
+            return None
+        dev = send(c.c_void_p)(cls, sel("currentDevice"))
+        if not (dev and has(dev, "setBatteryMonitoringEnabled:") and has(dev, "batteryLevel") and has(dev, "batteryState")):
+            return None
+        send(None, c.c_bool)(dev, sel("setBatteryMonitoringEnabled:"), True)
+        lvl = float(send(c.c_float)(dev, sel("batteryLevel")))
+        st = int(send(c.c_long)(dev, sel("batteryState")))
+        return (lvl, st) if lvl >= 0 else None
+    except Exception:
+        return None
+
+
+def low_power():
+    """True/False = Low Power Mode on/off, None if unknown. Never raises."""
+    try:
+        c, oc, send, sel, has = _objc()
+        cls = oc.objc_getClass(b"NSProcessInfo")
+        if cls and has(cls, "processInfo"):
+            pi = send(c.c_void_p)(cls, sel("processInfo"))
+            if pi and has(pi, "isLowPowerModeEnabled"):
+                return bool(send(c.c_bool)(pi, sel("isLowPowerModeEnabled")))
+    except Exception:
+        pass
+    return None
+
+
+def device_state(force=False):
+    """Network / battery / Low Power Mode, read at most every 10 s (the banner beats every 1.5 s)."""
+    now = time.time()
+    if force or now - _dev["t"] >= 10 or now < _dev["t"]:
+        _dev.update(t=now, net=net_state(), bat=battery_info(), low=low_power())
+    return _dev
+
+
+def warn_text(lvl=None):
+    """Combined banner warning: "\u26a0\ufe0e Hot serious Bat 18% Eco Cell" (only what applies, as much as fits). "" if nothing."""
+    lvl = thermal_level() if lvl is None else lvl
+    items = []
+    if lvl:
+        items.append("%s %s" % (t("hot"), THERMAL_NAMES[lvl]))
+    if CFG["power_warn"] or CFG["net_warn"] != "off":
+        d = device_state()
+        if CFG["power_warn"]:
+            b = d["bat"]
+            if b and b[1] == 1 and b[0] <= BAT_WARN:
+                items.append("%s %d%%" % (t("bat"), round(b[0] * 100)))
+            if d["low"]:
+                items.append(t("eco"))
+        if CFG["net_warn"] != "off" and d["net"] == "cell":
+            items.append(t("cell"))
+    out = "\u26a0\ufe0e"
+    for it in items:
+        if len(out) + 1 + len(it) <= WARN_MAX or out == "\u26a0\ufe0e":
+            out += " " + it
+    return out if items else ""
+
+
+def check_online(download=False):
+    """Fails at once (instead of waiting for timeouts) when there is no network. With net_warn = wifi, a download on
+    cellular data is refused. Does nothing if net_warn is off or the state cannot be read."""
+    mode = CFG["net_warn"]
+    if mode == "off":
+        return
+    s = net_state()
+    if s == "none":
+        fail(t("offline"))
+    if download and mode == "wifi" and s == "cell":
+        fail(t("wifionly"))
 
 
 ENC_SHORT = {"hevc_videotoolbox": "hevc-vt", "h264_videotoolbox": "h264-vt", "libx265": "x265", "libx264": "x264",
@@ -2058,6 +2187,7 @@ def cmd_get(sel, main, extras):
     it = d["items"][pick(sel, d["items"])]
     set_title("Viddya")                              # banner title: "Viddya" (timer and warning go next to it)
     report(0, G_PROC + " " + t("init"))
+    check_online(True)
     yt = get_ydl()
     url = d["url"]
     title = safe_title(d["title"], FILE_MAX)         # file name: safe and short; the full title goes to the metadata
