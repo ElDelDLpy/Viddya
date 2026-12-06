@@ -37,7 +37,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.0.8"
+VERSION = "0.0.9"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -2427,8 +2427,13 @@ def main():
         elif c == "haptic": cmd_haptic(sys.argv[2])
         elif c == "haptics": cmd_haptics(" ".join(sys.argv[2:]))
         elif c == "settings": cmd_settings(sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3] if len(sys.argv) > 3 else "")
-        elif c == "get": cmd_get(decode_arg(sys.argv[2], GET_END), decode_arg(sys.argv[3], GET_END) if len(sys.argv) > 3 else "",
-                                 decode_arg(sys.argv[4], GET_END) if len(sys.argv) > 4 else "")
+        elif c == "get":
+            if len(sys.argv) == 3:     # one argument: "selection§main§extras" (the shortcut's compact form, one Base64) or only the selection
+                p = (decode_arg(sys.argv[2]).split(GET_END, 2) + ["", ""])[:3]
+                cmd_get(p[0].strip(), p[1].strip(), p[2].strip())
+            else:                      # older form: one Base64 per argument, each one ending with the § marker
+                cmd_get(decode_arg(sys.argv[2], GET_END), decode_arg(sys.argv[3], GET_END) if len(sys.argv) > 3 else "",
+                        decode_arg(sys.argv[4], GET_END) if len(sys.argv) > 4 else "")
         else:
             fail(t("unknown"))
     except SystemExit:
