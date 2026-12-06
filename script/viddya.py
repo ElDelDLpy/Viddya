@@ -26,7 +26,10 @@
 #   python3 ~/Documents/Viddya/viddya.py update   -> updates pip and yt-dlp right now and prints their versions
 #   URL for `list` and the 3 arguments of `get`: the shortcut sends them as "b64:" + Base64 (so quotes, $ or ` coming from the
 #                   site never reach the shell as such); without the "b64:" prefix they are used as is (older shortcuts).
-import sys, os, re, json, glob, shutil, time, copy, threading, subprocess, atexit, unicodedata
+import sys, os, re, json, glob, shutil, time, copy, threading, subprocess, atexit, unicodedata, warnings
+# In Execute Long Command stderr is merged into the output the shortcut parses: a stray Python warning would corrupt the JSON.
+warnings.filterwarnings("ignore")
+os.environ.setdefault("PYTHONWARNINGS", "ignore")
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DOWNLOADS = os.path.join(BASE, "Downloads")
@@ -34,7 +37,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.0.5"
+VERSION = "0.0.6"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -969,18 +972,33 @@ def need(mod, pkg):
         return importlib.import_module(mod)
     except ImportError:
         pass
-    report(0, G_DOWN + " " + t("inst") + " " + pkg, bump=True)
+    label = G_DOWN + " " + t("inst") + " " + pkg
     os.environ["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-    os.system("pip install -q --disable-pip-version-check %s >/dev/null 2>&1" % pkg)
-    importlib.invalidate_caches()
-    for d in _site_dirs():
-        if d not in sys.path:
-            sys.path.append(d)
-    importlib.invalidate_caches()
+    cmd = "pip install -q --disable-pip-version-check %s >/dev/null 2>&1" % pkg
+
+    def try_import():
+        importlib.invalidate_caches()
+        for d in _site_dirs():
+            if d not in sys.path:
+                sys.path.append(d)
+        importlib.invalidate_caches()
+        try:
+            return importlib.import_module(mod)
+        except ImportError:
+            return None
+    # pip runs in a worker thread so run_bg keeps reporting progress (iOS may cancel a long command that goes quiet).
     try:
-        return importlib.import_module(mod)
-    except ImportError:
+        run_bg(lambda: os.system(cmd), label, (0, 0))
+    except Exception:
+        pass
+    m = try_import()
+    if m is None:       # some builds do not run pip outside the main thread: once more here (no heartbeat)
+        report(0, label, bump=True)
+        os.system(cmd)
+        m = try_import()
+    if m is None:
         fail("%s %s" % (t("instfail"), pkg))
+    return m
 
 
 def get_ydl():
@@ -1042,11 +1060,13 @@ def deps_update(banner=True):
     os.environ["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
     ok = False
     for pkg in DEPS_PKGS:
-        if banner:
-            report(0, G_DOWN + " " + t("upd") + " " + pkg, bump=True)
-            buzz("update")
+        cmd = "pip install -q -U --disable-pip-version-check --retries 1 --timeout 15 %s >/dev/null 2>&1" % pkg
         try:
-            rc = os.system("pip install -q -U --disable-pip-version-check --retries 1 --timeout 15 %s >/dev/null 2>&1" % pkg)
+            if banner:                               # inside a long command: worker thread + heartbeat while pip runs
+                buzz("update")
+                rc = run_bg(lambda: os.system(cmd), G_DOWN + " " + t("upd") + " " + pkg, (0, 0))
+            else:
+                rc = os.system(cmd)
         except Exception:
             rc = 1
         if pkg == "yt-dlp":                          # yt-dlp decides if it ended well; a pip hiccup alone does not force a retry
@@ -1525,22 +1545,46 @@ def enc_name(args):
     return "" if n == "copy" else ENC_SHORT.get(n, n)
 
 
+_ff_err = [""]   # last error line written by ffmpeg (kept for the failure message)
+
+
+def last_line(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        return lines[-1][:160] if lines else ""
+    except OSError:
+        return ""
+
+
 def run_ffmpeg(args, out, tmpdir, dur=0, label=None, vib=True):
     if vib:
         buzz("conv")
     prog = os.path.join(tmpdir, "ff_prog.txt")
-    cmd = "ffmpeg -y -hide_banner -loglevel error -nostats -progress %s %s" % (q(prog), " ".join(args))
+    err = os.path.join(tmpdir, "ff_err.txt")
+    # stdout+stderr of the command are merged into what the shortcut receives, so ffmpeg's messages go to a log file
+    cmd = "ffmpeg -y -hide_banner -loglevel error -nostats -progress %s %s > %s 2>&1" % (q(prog), " ".join(args), q(err))
 
     def frac():
         m = re.findall(r"out_time_us=(\d+)", open(prog).read())
         return min(float(m[-1]) / 1e6 / dur, 1.0) if (m and dur) else None
+
+    def attempt():
+        try:
+            os.remove(err)
+        except OSError:
+            pass
+        return os.system(cmd)
     label = label or (G_CONV + " " + t("conv"))
     enc = enc_name(args)             # shown after the timer ("Converting ◷ 4:34 · hevc-vt"): the timer is cut last
-    run_bg(lambda: os.system(cmd), label, U_PROCESS, frac, extra=lambda: enc)
-    if not os.path.exists(out) or os.path.getsize(out) == 0:
-        # fallback: some ffmpeg builds only work in the main thread (no heartbeat)
+    run_bg(attempt, label, U_PROCESS, frac, extra=lambda: enc)
+    _ff_err[0] = last_line(err)
+    if (not os.path.exists(out) or os.path.getsize(out) == 0) and not _ff_err[0]:
+        # No file AND ffmpeg wrote no error: it most likely never ran in the worker thread (some builds only work in the
+        # main thread; no heartbeat there). If ffmpeg did run and failed, it left its error in the log: no second try.
         report(U_PROCESS[0], label, bump=True)
-        os.system(cmd)
+        attempt()
+        _ff_err[0] = last_line(err)
 
 
 def q(p): return '"%s"' % p
@@ -2138,7 +2182,7 @@ def cmd_get(sel, main, extras):
     converted = how == "conv"
 
     if how == "failed":                      # nothing is deleted: the downloaded tracks stay in tmp
-        fail("%s %s" % (t("convfail"), tmp))
+        fail("%s %s%s" % (t("convfail"), tmp, (" | " + _ff_err[0]) if _ff_err[0] else ""))
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         os.remove(INFO)
