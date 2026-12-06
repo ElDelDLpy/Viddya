@@ -21,6 +21,7 @@
 # The list is built BEFORE downloading, only from what yt-dlp says, and it is sometimes wrong. That is why, when
 # each download finishes, the REAL FILE IS CHECKED (container, codecs, pixel format) and only then is it decided:
 # compatible -> copied | only the container differs -> repackaged | not compatible -> converted.
+#   python3 ~/Documents/Viddya/viddya.py info     -> free space (iOS figure and statvfs) and memory available
 #   python3 ~/Documents/Viddya/viddya.py version  -> prints the version
 #   python3 ~/Documents/Viddya/viddya.py update   -> updates pip and yt-dlp right now and prints their versions
 #   URL for `list` and the 3 arguments of `get`: the shortcut sends them as "b64:" + Base64 (so quotes, $ or ` coming from the
@@ -33,7 +34,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.0.4"
+VERSION = "0.0.5"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -154,6 +155,7 @@ TXT = {
     "convfail": ("could not convert; files kept in", "no se pudo convertir; archivos conservados en"),
     "hot":    ("Hot", "Caliente"),
     "freegb": ("%s GB free", "%s GB libres"),
+    "nospace": ("not enough space: needs ~%s GB, %s GB free", "no hay espacio: se necesitan ~%s GB, hay %s GB libres"),
 }
 
 
@@ -1167,6 +1169,7 @@ def build_list(info):
         tbr = f.get("tbr") or f.get("vbr")
         vc = fam(f)[0]
         items.append(dict(kind="m" if muxed else "v", fid=f["format_id"], ok=ok, height=h, unk=(vc == "?"),
+                          size=int(size_of(f, dur) or 0),
                           label="%s%s %s %s%s%s%s %s" % (("%dp" % h) if h else f.get("format_id"), str(fps) if fps > 30 else "", vc,
                                                           f.get("ext", ""), " +audio" if muxed else "", tag,
                                                           (" %dk" % tbr) if tbr else "", mb(size_of(f, dur)))))
@@ -1180,7 +1183,7 @@ def build_list(info):
     for f in abest.values():  # dict keeps insertion order = yt-dlp order (best first)
         ok = a_ok(f)
         ac = (f.get("acodec") or "?").split(".")[0]
-        items.append(dict(kind="a", fid=f["format_id"], ok=ok, unk=(ac == "?"),
+        items.append(dict(kind="a", fid=f["format_id"], ok=ok, unk=(ac == "?"), size=int(size_of(f, dur) or 0),
                           label="%s %s %s %dk%s" % (t("audio"), ac, f.get("ext"), f.get("abr") or 0,
                                                        "" if ok else " \u2192 m4a")))
     # First the check (compatible as is), then the unknown codec ("?", may turn out compatible), then the rest (need
@@ -1347,12 +1350,103 @@ def cmd_langs(sel, exclude=""):
                                   " \u2605" if l["default"] else ""))
 
 
+def _objc():
+    """ObjC runtime helpers, loaded once: (ctypes, libobjc, send, sel, has). Raises if the runtime is not there."""
+    if "oc" not in _sy:
+        import ctypes as c
+        try:
+            oc = c.CDLL("/usr/lib/libobjc.A.dylib")
+        except OSError:
+            oc = c.CDLL(None)
+        oc.objc_getClass.restype = c.c_void_p
+        oc.objc_getClass.argtypes = [c.c_char_p]
+        oc.sel_registerName.restype = c.c_void_p
+        oc.sel_registerName.argtypes = [c.c_char_p]
+
+        def send(res, *args):
+            return c.CFUNCTYPE(res, c.c_void_p, c.c_void_p, *args)(("objc_msgSend", oc))
+
+        def sel(n):
+            return oc.sel_registerName(n.encode())
+
+        def has(obj, name):  # avoids "unrecognized selector", which would abort all of a-Shell
+            return bool(obj) and bool(send(c.c_bool, c.c_void_p)(obj, sel("respondsToSelector:"), sel(name)))
+        _sy["oc"] = (c, oc, send, sel, has)
+    return _sy["oc"]
+
+
+def free_important(path=None):
+    """Free space as iOS Settings shows it (NSURLVolumeAvailableCapacityForImportantUsageKey: includes what iOS can
+    purge). None if it cannot be read. Never raises."""
+    try:
+        c, oc, send, sel, has = _objc()
+        c.CDLL(_FW % ("Foundation", "Foundation"))
+        g = oc.objc_getClass
+        ns, url_c, arr_c = g(b"NSString"), g(b"NSURL"), g(b"NSArray")
+        if not (ns and url_c and arr_c and has(ns, "stringWithUTF8String:") and has(url_c, "fileURLWithPath:")
+                and has(arr_c, "arrayWithObject:")):
+            return None
+        mk = lambda txt: send(c.c_void_p, c.c_char_p)(ns, sel("stringWithUTF8String:"), txt.encode("utf-8"))
+        url = send(c.c_void_p, c.c_void_p)(url_c, sel("fileURLWithPath:"), mk(os.path.abspath(path or BASE)))
+        if not url or not has(url, "resourceValuesForKeys:error:"):
+            return None
+        key = mk("NSURLVolumeAvailableCapacityForImportantUsageKey")  # the constant's value is its own name
+        arr = send(c.c_void_p, c.c_void_p)(arr_c, sel("arrayWithObject:"), key)
+        err = c.c_void_p(0)
+        d = send(c.c_void_p, c.c_void_p, c.POINTER(c.c_void_p))(url, sel("resourceValuesForKeys:error:"), arr, c.byref(err))
+        if not d or not has(d, "objectForKey:"):
+            return None
+        num = send(c.c_void_p, c.c_void_p)(d, sel("objectForKey:"), key)
+        if not num or not has(num, "longLongValue"):
+            return None
+        v = int(send(c.c_longlong)(num, sel("longLongValue")))
+        return v if v > 0 else None
+    except Exception:
+        return None
+
+
 def free_bytes(path=None):
+    """Free space: the iOS figure if it can be read, otherwise statvfs (which is usually lower)."""
+    v = free_important(path)
+    if v:
+        return v
     try:
         sv = os.statvfs(path or BASE)
         return sv.f_bavail * sv.f_frsize
     except (OSError, AttributeError):
         return None
+
+
+LOW_MEM = 700 * 1048576   # below this much available memory, the heavy software HEVC encoder (x265) is tried last
+
+
+def mem_available():
+    """Bytes this app can still allocate before iOS kills it (os_proc_available_memory, iOS 13+). None if unknown."""
+    try:
+        import ctypes as c
+        f = c.CDLL(None).os_proc_available_memory
+        f.restype, f.argtypes = c.c_size_t, []
+        v = int(f())
+        return v if v > 0 else None
+    except Exception:
+        return None
+
+
+def mem_low():
+    m = mem_available()
+    return m is not None and m < LOW_MEM
+
+
+def cmd_info():
+    fi, ss, m = free_important(), None, mem_available()
+    try:
+        sv = os.statvfs(BASE)
+        ss = sv.f_bavail * sv.f_frsize
+    except (OSError, AttributeError):
+        pass
+    g = lambda v: ("%.2f GB" % (v / 1e9)) if v else "?"
+    print("free (iOS): %s | free (statvfs): %s" % (g(fi), g(ss)))
+    print("memory available: %s%s" % (("%d MB" % (m // 1048576)) if m else "?", " (low)" if mem_low() else ""))
 
 
 def thermal_state():
@@ -1761,6 +1855,8 @@ def video_attempts(x, info, size, dur, tmp):
             sets.append(("libkvazaar", kvz))
         if not hdr and ob == 8:                                  # HDR or 10 bits to 8 bits without tone mapping would look dull
             sets += [("libx264", x264), ("h264_videotoolbox", h264vt)]
+    if mem_low():                                                # little memory: x265 (the heaviest) goes last, hardware first
+        sets = [s for s in sets if s[0] != "libx265"] + [s for s in sets if s[0] == "libx265"]
     have = ffmpeg_encoders(tmp)
     return [o for n, o in sets if not have or n in have] or [o for n, o in sets]
 
@@ -1951,6 +2047,11 @@ def cmd_get(sel, main, extras):
                 else:
                     streams.append(("bestaudio[ext=m4a]/bestaudio", True, "a"))
 
+    need_b = int(it.get("size") or 0) * 2.2          # download + result (+ a margin); only if the site gave a size
+    fb = free_bytes() if need_b else None
+    if fb is not None and fb < need_b:
+        fail(t("nospace") % ("%.1f" % (need_b / 1e9), "%.1f" % (fb / 1e9)))
+
     for old in glob.glob(os.path.join(TMP_DIR, "tmp_*")):
         try:
             if time.time() - os.path.getmtime(old) > 86400:
@@ -2082,6 +2183,9 @@ def main():
         return
     if sys.argv[1:] == ["update"]:
         cmd_update()
+        return
+    if sys.argv[1:] == ["info"]:
+        cmd_info()
         return
     if len(sys.argv) < 3 and sys.argv[1:] != ["settings"]:
         fail(t("usage"))
