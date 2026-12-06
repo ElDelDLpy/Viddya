@@ -37,7 +37,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.0.7"
+VERSION = "0.0.8"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -1495,22 +1495,14 @@ def thermal_state():
     """NSProcessInfo.thermalState: 0 nominal | 1 fair | 2 serious | 3 critical. None if it cannot be read.
     Never raises."""
     try:
-        import ctypes as c
-        oc = c.CDLL("/usr/lib/libobjc.A.dylib")
-        oc.objc_getClass.restype = c.c_void_p
-        oc.objc_getClass.argtypes = [c.c_char_p]
-        oc.sel_registerName.restype = c.c_void_p
-        oc.sel_registerName.argtypes = [c.c_char_p]
-
-        def send(res, *args):
-            return c.CFUNCTYPE(res, c.c_void_p, c.c_void_p, *args)(("objc_msgSend", oc))
+        c, oc, send, sel, has = _objc()
         pcls = oc.objc_getClass(b"NSProcessInfo")
-        if not pcls:
+        if not (pcls and has(pcls, "processInfo")):
             return None
-        pi = send(c.c_void_p)(pcls, oc.sel_registerName(b"processInfo"))
-        if not pi:
+        pi = send(c.c_void_p)(pcls, sel("processInfo"))
+        if not (pi and has(pi, "thermalState")):
             return None
-        v = int(send(c.c_long)(pi, oc.sel_registerName(b"thermalState")))
+        v = int(send(c.c_long)(pi, sel("thermalState")))
         return v if 0 <= v <= 3 else None
     except Exception:
         return None
