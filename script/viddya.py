@@ -37,7 +37,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.0.10"
+VERSION = "0.0.11"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -77,12 +77,15 @@ except OSError:
 #                  warn = `list`/`get` stop at once with "no connection" instead of waiting for timeouts, and the banner title shows
 #                  "Cell" while the iPhone is on cellular data. wifi = like warn, and `get` also refuses to download on cellular.
 #                  off = no checks. Changed from Settings > Network warning.
+#   frag_threads : 4 (default) | 1 | 2 | 8 | 16 = fragments downloaded in parallel (yt-dlp concurrent_fragment_downloads). Only HLS/DASH
+#                  (many small fragments) gain speed; a direct MP4 is unchanged. It is capped at 2 when the iPhone is in thermal state
+#                  serious/critical or has little memory. Changed from Settings > Parallel fragments.
 #   power_warn   : true (default) | false = off | WARNING only (never pauses anything): the banner title shows "Bat NN%" when the
 #                  battery is at 20% or less and unplugged, and "Eco" (Ahorro) when Low Power Mode is on. Settings > Power warning.
 # If the file is missing, corrupt or lacks keys, the default values are used and it is rewritten in full.
 CFG_DEFAULT = {"haptics": True, "haptic_mode": "auto", "lang": "auto", "keep_hdr": True,
                "author_mode": "both", "metadata": "all", "show_free": True, "thermal_warn": True, "use_cache": False, "preview_out": True, "auto_update": True, "codec": "auto",
-               "net_warn": "warn", "power_warn": True}
+               "net_warn": "warn", "power_warn": True, "frag_threads": 4}
 CFG = dict(CFG_DEFAULT)
 
 
@@ -95,6 +98,8 @@ def cfg_valid(k, v):
         return v in ("auto", "hevc", "h264")
     if k == "net_warn":
         return v in ("warn", "off", "wifi")
+    if k == "frag_threads":
+        return type(v) is int and v in (1, 2, 4, 8, 16)
     if k == "author_mode":
         return v in ("name", "handle", "both", "off")
     if k == "metadata":
@@ -760,6 +765,7 @@ SETTINGS = (
     ("thermal_warn", ("Thermal warning", "Aviso termico"), ONOFF) + _bool("thermal_warn"),
     ("net_warn", ("Network warning", "Aviso de red"), ("warn", "off", "wifi"), lambda: CFG["net_warn"], lambda v: CFG.__setitem__("net_warn", v)),
     ("power_warn", ("Power warning", "Aviso de energia"), ONOFF) + _bool("power_warn"),
+    ("frag_threads", ("Parallel fragments", "Fragmentos paralelos"), ("1", "2", "4", "8", "16"), lambda: str(CFG["frag_threads"]), lambda v: CFG.__setitem__("frag_threads", int(v))),
     ("use_cache", ("Cache", "Cache"), ONOFF) + _bool("use_cache"),
     ("preview_out", ("Preview output", "Salida para vista previa"), ONOFF) + _bool("preview_out"),
     ("auto_update", ("Weekly updates", "Actualizacion semanal"), ONOFF) + _bool("auto_update"),
@@ -964,6 +970,18 @@ def yopts(**kw):
          "socket_timeout": 60, "retries": 10, "fragment_retries": 10}
     o.update(kw)
     return o
+
+
+def frag_threads():
+    """Parallel HLS/DASH fragments for downloads: the setting, capped at 2 when the iPhone is hot (serious/critical) or low on memory."""
+    n = CFG["frag_threads"]
+    try:
+        hot = (thermal_state() or 0) >= 2
+        if n > 2 and (hot or mem_low()):
+            n = 2
+    except Exception:
+        pass
+    return n
 
 
 def _site_dirs():
@@ -2335,7 +2353,7 @@ def cmd_get(sel, main, extras):
                     if sp:
                         st["sp"], st["ts"] = float(sp), now
             opts = yopts(format=fid, outtmpl=os.path.join(tmp, "s%d.%%(ext)s" % i),
-                         progress_hooks=[hook], noprogress=True)
+                         progress_hooks=[hook], noprogress=True, concurrent_fragment_downloads=frag_threads())
             info = None
             if base is not None:
                 try:
