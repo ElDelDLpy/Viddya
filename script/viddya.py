@@ -40,7 +40,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.0.13"
+VERSION = "0.0.14"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -73,20 +73,18 @@ except OSError:
 #                  first, the other as a fallback. H.264 is never used for HDR or 10 bits while keep_hdr is on.
 #   auto_update  : true (default) | false = once a week, at the start of `list`, updates pip and yt-dlp (pip install -U) in
 #                  silence. If there is no network it just tries again later. Changed from Settings > Weekly updates.
-#   use_cache    : false (default) | true = `list` reuses the last analysis of the SAME url instead of querying the site again
-#                  (only if it is recent, see LIST_CACHE_MAX_AGE, and the video is not a live stream). Without it, every
+#   use_cache    : true (default) | false = `list` reuses the last analysis of the SAME url instead of querying the site again
+#                  (only if it is recent, see LIST_CACHE_MAX_AGE, and the video is not a live stream). With it off, every
 #                  `list` queries the site. Also: viddya.py haptics cache on|off|toggle|status|list
-#   net_warn     : true (default) | false = WARNING only: with cellular data the banner title shows "\u21c5 Cell min" (mode min) or
-#                  "\u21c5 Cell" (mode on, only if the download is heavy, see CELL_WARN_MB), in the phases that use the network; and `list`
-#                  shows a line in the menu title for mode min. Settings > Network warning. (The "waits for Wi-Fi" notice of mode off
-#                  and "no connection" are not warnings: they always show.) `list`/`get` stop at once with "no connection".
-#   cell_data    : "on" (default) | "off" | "min" = MODE, use of cellular data by `get`:
-#                  on  = downloads normally on cellular data.
-#                  off = with cellular data `get` PAUSES (before analyzing/downloading, or in the middle if the iPhone switches to
-#                        cellular): the banner only says "Connect to Wi-Fi" and it continues by itself when Wi-Fi/Ethernet is back.
-#                  min = MINIMUM: on cellular data it only downloads what is small (up to MIN_CELL_MB, size unknown counts as big),
-#                        one track and one fragment at a time, and it skips the weekly update; anything bigger waits like "off".
-#                  Settings > Use mobile data.
+#   net_warn     : true (default) | false = WARNING only: with cellular data (and mobile data NOT blocked) the banner title shows
+#                  "\u21c5 Cell" in the phases that use the network, only if the download is heavy (see CELL_WARN_MB). (The "waits for
+#                  Wi-Fi" notice of block_cell and "no connection" are not warnings: they always show.) `list`/`get` stop at once
+#                  with "no connection". Settings > Network warning.
+#   block_cell   : true (default) | false = BLOCK mobile data in `get`: with cellular data `get` PAUSES (before analyzing/downloading,
+#                  or in the middle if the iPhone switches to cellular): the banner only says "Connect to Wi-Fi" and it continues by
+#                  itself when Wi-Fi/Ethernet is back. false = downloads normally on cellular data. The weekly update also skips
+#                  cellular data while it is blocked. Settings > Block mobile data.
+#                  (Replaces the old "cell_data" on|off|min: the old key is dropped from the config file; the "min" mode no longer exists.)
 #   attn_wait    : 4 (default) | 1 | 2 | 8 | 15 | 30 = minutes `get` waits when it NEEDS ATTENTION (the pause above): it vibrates ("attn",
 #                  medium) every ATTN_EVERY seconds; if nobody attends it in that time it aborts and prints a JSON with
 #                  "state": "aborted_unattended" and "unattended": "Waited ... and it was not attended; aborted the process of: ...".
@@ -101,8 +99,8 @@ except OSError:
 #                  battery is at 20% or less and unplugged, and "Eco" (Ahorro) when Low Power Mode is on. Settings > Power warning.
 # If the file is missing, corrupt or lacks keys, the default values are used and it is rewritten in full.
 CFG_DEFAULT = {"haptics": True, "haptic_mode": "auto", "lang": "auto", "keep_hdr": True,
-               "author_mode": "both", "metadata": "all", "show_free": True, "thermal_warn": True, "use_cache": False, "preview": True, "auto_update": True, "codec": "auto",
-               "net_warn": True, "cell_data": "on", "attn_wait": 4, "power_warn": True, "frag_threads": 4, "parallel_dl": 4}
+               "author_mode": "both", "metadata": "all", "show_free": True, "thermal_warn": True, "use_cache": True, "preview": True, "auto_update": True, "codec": "auto",
+               "net_warn": True, "block_cell": True, "attn_wait": 4, "power_warn": True, "frag_threads": 4, "parallel_dl": 4}
 CFG = dict(CFG_DEFAULT)
 ATTN_OPTIONS = (1, 2, 4, 8, 15, 30)
 PAR_OPTIONS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000)
@@ -119,8 +117,6 @@ def cfg_valid(k, v):
         return type(v) is int and v in (1, 2, 4, 8, 16)
     if k == "parallel_dl":
         return type(v) is int and v in PAR_OPTIONS
-    if k == "cell_data":
-        return v in ("on", "off", "min")
     if k == "attn_wait":
         return type(v) is int and v in ATTN_OPTIONS
     if k == "author_mode":
@@ -204,8 +200,6 @@ TXT = {
     "cell":   ("Cell", "Datos"),
     "netok":  ("Network", "Red"),
     "nodl":   ("Waits for Wi-Fi", "Esperar\u00e1 Wi-Fi"),
-    "minl":   ("min \u2264%d MB", "m\u00edn \u2264%d MB"),
-    "cellmin": ("Cell min", "Datos min"),
     "p_scan": ("Analysis", "An\u00e1lisis"),
     "p_down": ("Download", "Descarga"),
     "abortmsg": ("Waited %s and it was not attended; aborted the process of:", "Se esper\u00f3 durante %s y no se atendi\u00f3; se abort\u00f3 el proceso de:"),
@@ -791,7 +785,7 @@ SETTINGS = (
     ("haptics", ("Haptics", "Vibracion"), ("auto", "core", "system", "off"), _get_haptics, _set_haptics),
     ("thermal_warn", ("Thermal warning", "Aviso termico"), ONOFF) + _bool("thermal_warn"),
     ("net_warn", ("Network warning", "Aviso de red"), ONOFF) + _bool("net_warn"),
-    ("cell_data", ("Use mobile data", "Usar datos moviles"), ("on", "off", "min"), lambda: CFG["cell_data"], lambda v: CFG.__setitem__("cell_data", v)),
+    ("block_cell", ("Block mobile data", "Bloquear datos moviles"), ONOFF) + _bool("block_cell"),
     ("attn_wait", ("Attention wait (min)", "Espera de atencion (min)"), tuple(str(x) for x in ATTN_OPTIONS), lambda: str(CFG["attn_wait"]), lambda v: CFG.__setitem__("attn_wait", int(v))),
     ("power_warn", ("Power warning", "Aviso de energia"), ONOFF) + _bool("power_warn"),
     ("frag_threads", ("Parallel fragments", "Fragmentos paralelos"), ("1", "2", "4", "8", "16"), lambda: str(CFG["frag_threads"]), lambda v: CFG.__setitem__("frag_threads", int(v))),
@@ -931,8 +925,7 @@ _pw_lock = threading.Lock()
 _abort = [False]               # set by the main thread when nobody attended the pause in time
 _gate = {"t": 0.0, "cell": False}
 _xfer = {"bytes": 0}           # size of the selected download (0 = unknown), set by `get`
-MIN_CELL_MB = 50               # mode min: on cellular data only downloads up to this size
-CELL_WARN_MB = 100             # mode on: the banner warns about cellular data from this size
+CELL_WARN_MB = 100             # mobile data not blocked: the banner warns about cellular data from this size
 ATTN_EVERY = 6                 # seconds between the vibrations while it waits for attention
 
 
@@ -951,15 +944,8 @@ def on_cell():
     return _gate["cell"]
 
 
-def min_cell():
-    return CFG["cell_data"] == "min" and on_cell()
-
-
 def cell_blocked():
-    m = CFG["cell_data"]
-    if m == "on" or not on_cell():
-        return False
-    return m == "off" or not (0 < _xfer["bytes"] <= MIN_CELL_MB * 1048576)
+    return CFG["block_cell"] and on_cell()
 
 
 def pause_text():
@@ -1119,8 +1105,6 @@ def yopts(**kw):
 
 def frag_threads():
     n = CFG["frag_threads"]
-    if min_cell():
-        return 1
     try:
         hot = (thermal_state() or 0) >= 2
         if n > 2 and (hot or mem_low()):
@@ -1132,8 +1116,6 @@ def frag_threads():
 
 def par_threads():
     n = CFG["parallel_dl"]
-    if min_cell():
-        return 1
     try:
         if n > 2 and ((thermal_state() or 0) >= 2 or mem_low()):
             n = 2
@@ -1277,7 +1259,7 @@ def maybe_update_deps():
     try:
         if not deps_due():
             return
-        if CFG["cell_data"] != "on" and net_state() == "cell":    # modes off/min: no weekly update on cellular data
+        if CFG["block_cell"] and net_state() == "cell":    # mobile data blocked: no weekly update on cellular data
             return
         import importlib.util
         if importlib.util.find_spec("yt_dlp") is None:    # not installed yet: need() installs the latest one
@@ -1850,18 +1832,15 @@ G_NET = {"wifi": "\u224b", "eth": "\u21c4", "cell": "\u21c5", "ok": "\u224b", "n
 
 
 def net_line():
-    """Line for the title of the list menu, ONLY when it is useful: no connection, cellular data with mode off (it will wait for
-    Wi-Fi) or with mode min (limits, if Network warning is on). On Wi-Fi / Ethernet or with mode on it is not shown. \"\" if nothing."""
+    """Line for the title of the list menu, ONLY when it is useful: no connection, cellular data with mobile data blocked (it will
+    wait for Wi-Fi). On Wi-Fi / Ethernet or with mobile data allowed it is not shown. \"\" if nothing."""
     k = net_kind()
     if k == "none":
         return "%s %s" % (G_NET[k], t("offline"))
     if k != "cell":
         return ""
-    m = CFG["cell_data"]
-    if m == "off":
+    if CFG["block_cell"]:
         return "%s %s \u00b7 %s %s" % (G_NET[k], t("cell"), G_PAUSE, t("nodl"))
-    if m == "min" and CFG["net_warn"]:
-        return "%s %s \u00b7 %s" % (G_NET[k], t("cell"), t("minl") % MIN_CELL_MB)
     return ""
 
 
@@ -1921,10 +1900,7 @@ def warn_items(lvl=None):
             if d["low"]:
                 items.append(t("eco"))
         if CFG["net_warn"] and d["net"] == "cell" and _net_phase[0]:
-            m = CFG["cell_data"]
-            if m == "min":
-                items.append("%s %s" % (G_NET["cell"], t("cellmin")))
-            elif m == "on" and _xfer["bytes"] >= CELL_WARN_MB * 1048576:
+            if not CFG["block_cell"] and _xfer["bytes"] >= CELL_WARN_MB * 1048576:
                 items.append("%s %s" % (G_NET["cell"], t("cell")))
     return items
 
