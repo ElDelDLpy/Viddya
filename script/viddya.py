@@ -37,7 +37,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.0.9"
+VERSION = "0.0.10"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -2109,8 +2109,12 @@ def lang_meta(langs):
         iso = ISO3.get(c.split("-")[0].lower(), c.split("-")[0].lower())
         # By default iOS plays the track that matches the system language (Spanish), ignoring "default".
         # That is why only the main one carries a language; the extras go as 'und' + a title with the code.
+        # MP4 does not store a per-track "title": only handler_name survives in the file, so the code goes in both
+        # (without handler_name the extra tracks all ended up as an unlabeled "und").
         args += ["-metadata:s:a:%d" % k, "language=%s" % (iso if k == 0 else "und"),
-                 "-metadata:s:a:%d" % k, "title=%s" % c, "-disposition:a:%d" % k, "default" if k == 0 else "0"]
+                 "-metadata:s:a:%d" % k, "title=%s" % c,
+                 "-metadata:s:a:%d" % k, "handler_name=%s" % c,
+                 "-disposition:a:%d" % k, "default" if k == 0 else "0"]
     return args
 
 
