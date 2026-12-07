@@ -21,6 +21,8 @@
 # The list is built BEFORE downloading, only from what yt-dlp says, and it is sometimes wrong. That is why, when
 # each download finishes, the REAL FILE IS CHECKED (container, codecs, pixel format) and only then is it decided:
 # compatible -> copied | only the container differs -> repackaged | not compatible -> converted.
+# At the end of `get` (video) the RESULT file is read again and the banner / output shows its dynamic range and bit depth:
+#   "HDR10 10-bit" (kept) | "HDR10 10-bit → SDR 8-bit" (HDR dropped: keep_hdr off or 8-bit encoder) | "SDR 8-bit" | HLG | DV (Dolby Vision)
 #   python3 ~/Documents/Viddya/viddya.py info     -> free space (iOS figure and statvfs), memory available, device model/RAM and hardware decoders
 #   python3 ~/Documents/Viddya/viddya.py version  -> prints the version
 #   python3 ~/Documents/Viddya/viddya.py update   -> updates pip and yt-dlp right now and prints their versions
@@ -37,7 +39,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.0.11"
+VERSION = "0.0.12"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -1940,6 +1942,7 @@ def probe_ffprobe(path, tmp):
             r["bits"] = pix_bits(px)
             r["retag"] = r["v"] == "hevc" and (st.get("codec_tag_string") or "").lower() == "hev1"
             r["trc"] = (st.get("color_transfer") or "").lower()
+            r["dv"] = (st.get("codec_tag_string") or "").lower().startswith("dvh")
             try:
                 r["kbps"] = int(round(int(st.get("bit_rate")) / 1000.0))
             except (TypeError, ValueError):
@@ -1980,6 +1983,7 @@ def probe_mp4(path):
                     i = data.find(b"colr")
                     if i >= 0 and data[i + 4:i + 8] == b"nclx":  # transfer: 16 = PQ (HDR10), 18 = HLG
                         r["trc"] = {16: "smpte2084", 18: "arib-std-b67"}.get(int.from_bytes(data[i + 10:i + 12], "big"), "")
+                    r["dv"] = fcc.startswith("dvh") or b"dvcC" in data or b"dvvC" in data
                     i = data.find(b"hvcC")
                     if i >= 0 and r["v"] == "hevc":  # only 4:2:0 up to 10 bits
                         c = data[i + 4:]
@@ -2022,6 +2026,7 @@ def probe_ffmpeg(path, tmp):
             r["bits"] = pix_bits(px)
             tr_ = re.search(r"smpte2084|arib-std-b67", ln)
             r["trc"] = tr_.group(0) if tr_ else ""
+            r["dv"] = bool(re.search(r"\bdvh[1e]\b", ln))
             kb = re.search(r",\s*(\d+)\s*kb/s", ln)
             r["kbps"] = int(kb.group(1)) if kb else None
             tag = re.search(r"\((\w{4}) / 0x", ln)
@@ -2051,6 +2056,28 @@ def describe(path, info, tmp):
     return meta_desc(path or "", info)
 
 
+def hdr_label(x):
+    """Dynamic range + depth of a described video: "HDR10 10-bit", "HLG 10-bit", "DV+HDR10 10-bit", "SDR 8-bit"."""
+    k = [n for n, on in (("DV", x.get("dv")), ({"smpte2084": "HDR10", "arib-std-b67": "HLG"}.get(x.get("trc") or "", ""), True)) if n and on]
+    return "%s %d-bit" % ("+".join(k) or "SDR", x.get("bits", 8))
+
+
+def hdr_change(a, b):
+    """What remained: "HDR10 10-bit" if nothing changed, "HDR10 10-bit → SDR 8-bit" if it changed. "" if the result could not be read from the file."""
+    if not b or b.get("src") != "file" or not b.get("v"):
+        return ""
+    nb = hdr_label(b)
+    na = hdr_label(a) if (a and a.get("src") == "file" and a.get("v")) else ""
+    return nb if (not na or na == nb) else "%s → %s" % (na, nb)
+
+
+_vid = {}            # path of the downloaded video (before converting), to compare it with the result
+
+
+def probe_hdr(path, tmp):
+    """Like describe(), but ffmpeg's text goes BEFORE reading the mp4 boxes: x265 / VideoToolbox may write the HDR transfer
+    only inside the stream (VUI), and without the `colr` box the box reader would call it SDR."""
+    return probe_ffprobe(path, tmp) or probe_ffmpeg(path, tmp) or probe_mp4(path)
 HDR_TAGS = {"smpte2084": ("bt2020", "smpte2084", "bt2020nc"), "arib-std-b67": ("bt2020", "arib-std-b67", "bt2020nc")}
 _ENC = {}
 
@@ -2183,6 +2210,7 @@ def assemble(it, files, langs, title, tmp, dur, meta=None):
     checked = all(x["src"] == "file" for x in ds)
     report(U_PROCESS[0], G_PROC + " " + t("proc"), bump=True)
     x, info0, src0 = ds[0], files[0][2], q(files[0][0])
+    _vid["path"] = files[0][0]
     audio_only = it["kind"] == "a"
     good = a_good(x, True) if audio_only else False
     ext = "m4a" if audio_only else "mp4"
@@ -2392,6 +2420,12 @@ def cmd_get(sel, main, extras):
 
     if how == "failed":                      # nothing is deleted: the downloaded tracks stay in tmp
         fail("%s %s%s" % (t("convfail"), tmp, (" | " + _ff_err[0]) if _ff_err[0] else ""))
+    hdr = ""
+    if it["kind"] != "a" and os.path.exists(out):      # the RESULT is read again (before deleting tmp): what really remained
+        try:
+            hdr = hdr_change(probe_hdr(_vid["path"], tmp) if _vid.get("path") and os.path.exists(_vid["path"]) else None, probe_hdr(out, tmp))
+        except Exception:
+            hdr = ""
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         os.remove(INFO)
@@ -2407,13 +2441,13 @@ def cmd_get(sel, main, extras):
     size = "%.1f MB" % (os.path.getsize(out) / 1048576)
     _hot[0] = ""                                     # finished: the warning no longer applies
     set_title("Viddya")
-    finish(" \u00b7 ".join([G_DONE + " " + t("done"), size, status] + (["audio: " + ", ".join(langs)] if langs else [])))
+    finish(" \u00b7 ".join([G_DONE + " " + t("done"), size] + ([hdr] if hdr else []) + [status] + (["audio: " + ", ".join(langs)] if langs else [])))
     if CFG["preview_out"]:
         print(json.dumps(dict(abs_file_path=os.path.realpath(out), abs_file_title=os.path.basename(out)), ensure_ascii=False))
     else:
         print("%s %s" % ("\u26a0\ufe0e" if how == "kept" else (CONV if converted else OK), status))
         print(out)
-        print("%s%s" % (size, (" | audio: " + ", ".join(langs)) if langs else ""))
+        print("%s%s%s" % (size, (" | " + hdr) if hdr else "", (" | audio: " + ", ".join(langs)) if langs else ""))
     buzz("done", True)
 
 
