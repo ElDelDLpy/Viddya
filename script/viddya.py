@@ -7,8 +7,12 @@
 #                                                               languages (nothing after "---" if there are not several): ONE analysis for everything
 #   python3 ~/Documents/Viddya/viddya.py langs "<line>"      -> available audio languages (empty if there are not several)
 #   python3 ~/Documents/Viddya/viddya.py get "<line>" "<main language>" "<line1,line2,...>"
-#         -> prints ONE JSON line: result_ok, abs_file_path, abs_file_title, rel_file_path (from ~/Documents), GETINFO (size, HDR, status),
-#            and preview_on or preview_off (Preview setting)
+#         -> prints ONE JSON line: result_ok, abs_file_path, abs_file_title, rel_file_path (from ~/Documents), get_info (size, HDR, status),
+#            view_in_quicklook (true ONLY if the Preview setting is on and the iPhone is unlocked; otherwise the key is absent) and
+#            lock_state ("locked" ONLY if it finished with the iPhone locked; otherwise absent): "has any value" / "has no value" in Shortcuts. If the iPhone is locked when
+#            everything is ready, it vibrates once and prints the JSON right away (it does not wait for the unlock).
+#            Preview is then not applied (no view_in_quicklook).
+#   python3 ~/Documents/Viddya/viddya.py lock [seconds]     -> tests the lock detection (lock/unlock the iPhone while it runs)
 #   python3 ~/Documents/Viddya/viddya.py haptic all|scan|ready|down|tick|conv|update|done|error|heat|crit|attn  -> tests the Taptic Engine
 #   python3 ~/Documents/Viddya/viddya.py settings [NN [MM]]  -> settings menu GENERATED HERE (the shortcut only shows it):
 #         settings        -> one line per setting: "NN Label: current value"
@@ -22,7 +26,7 @@
 # The list is built BEFORE downloading, only from what yt-dlp says, and it is sometimes wrong. That is why, when
 # each download finishes, the REAL FILE IS CHECKED (container, codecs, pixel format) and only then is it decided:
 # compatible -> copied | only the container differs -> repackaged | not compatible -> converted.
-# At the end of `get` (video) the RESULT file is read again and the banner / GETINFO shows its dynamic range and bit depth:
+# At the end of `get` (video) the RESULT file is read again and the banner / get_info shows its dynamic range and bit depth:
 #   "HDR10 10-bit" (kept) | "HDR10 10-bit → SDR 8-bit" (HDR dropped: keep_hdr off or 8-bit encoder) | "SDR 8-bit" | HLG | DV (Dolby Vision)
 #   python3 ~/Documents/Viddya/viddya.py info     -> free space (iOS figure and statvfs), memory available, device model/RAM and hardware decoders
 #   python3 ~/Documents/Viddya/viddya.py version  -> prints the version
@@ -40,7 +44,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.0.14"
+VERSION = "0.1.5"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -67,7 +71,7 @@ except OSError:
 #   thermal_warn : true (default) | false = off | WARNING only: if the iPhone is in thermal state serious/critical, the banner title
 #                  shows "Viddya ⚠︎ Hot serious" at any stage (analyzing, downloading, converting). It never pauses or stops anything.
 #                  Changed from Settings > Thermal warning in the shortcut.
-#   preview      : true (default) | false = the JSON at the end of `get` carries "preview_on" (the shortcut opens Preview) or "preview_off" (it shows an alert instead).
+#   preview      : true (default) | false = the JSON at the end of `get` carries "view_in_quicklook": true (the shortcut opens Quick Look) or does not carry the key (it shows an alert instead).
 #   codec        : "auto" (default) | "hevc" | "h264" = VIDEO codec to prefer WHEN a conversion is needed (already compatible video is
 #                  still copied as is). auto = HEVC, or H.264 when HDR/10 bits are dropped (keep_hdr off). hevc/h264 = that one
 #                  first, the other as a fallback. H.264 is never used for HDR or 10 bits while keep_hdr is on.
@@ -181,6 +185,7 @@ TXT = {
     "converted": ("converted", "convertido"),
     "inst":   ("Installing", "Instalando"),
     "upd":    ("Updating", "Actualizando"),
+    "updfail": ("update failed", "fallo la actualizacion"),
     "instfail": ("could not install", "no se pudo instalar"),
     "copied": ("copied without re-encoding", "copiado sin recodificar"),
     "remuxed": ("repackaged without re-encoding", "reempaquetado sin recodificar"),
@@ -200,6 +205,8 @@ TXT = {
     "cell":   ("Cell", "Datos"),
     "netok":  ("Network", "Red"),
     "nodl":   ("Waits for Wi-Fi", "Esperar\u00e1 Wi-Fi"),
+    "unlock": ("Unlock iPhone", "Desbloquea"),
+    "ready":  ("Ready \u00b7 waiting for you", "Listo \u00b7 te espero"),
     "p_scan": ("Analysis", "An\u00e1lisis"),
     "p_down": ("Download", "Descarga"),
     "abortmsg": ("Waited %s and it was not attended; aborted the process of:", "Se esper\u00f3 durante %s y no se atendi\u00f3; se abort\u00f3 el proceso de:"),
@@ -1228,14 +1235,39 @@ def deps_due():
     return now - _stamp(d, "ok", now) >= DEPS_EVERY and now - _stamp(d, "try", now) >= DEPS_RETRY
 
 
+_dep_fail = {}      # pkg -> True if the last deps_update did NOT really finish (offline, pip error...)
+
+
+def _pip_log_bad(path):
+    """pip exits with 0 when there is no network but the package is already installed ("Requirement already satisfied"):
+    the retry / connection warnings in its output are what say that nothing was really checked."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            txt = fh.read().lower()
+    except OSError:
+        return False
+    return any(k in txt for k in ("retrying", "failed to establish", "connection", "could not fetch", "name resolution",
+                                  "timed out", "no matching distribution"))
+
+
 def deps_update(banner=True):
     """pip install -U pip yt-dlp. Silent (the output of `list` is read by the shortcut); with banner it says which one it is
     updating, in the banner. True if yt-dlp ended well."""
     import importlib
     os.environ["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
     ok = False
+    _dep_fail.clear()
+    try:
+        if net_state() == "none":                    # no network: nothing to try (and nothing to mark as done)
+            for pkg in DEPS_PKGS:
+                _dep_fail[pkg] = True
+            deps_save(**{"try": time.time()})
+            return False
+    except Exception:
+        pass
     for pkg in DEPS_PKGS:
-        cmd = "pip install -q -U --disable-pip-version-check --retries 1 --timeout 15 %s >/dev/null 2>&1" % pkg
+        log = os.path.join(TMP_DIR, "pip_%s.log" % pkg)
+        cmd = 'pip install -q -U --disable-pip-version-check --retries 1 --timeout 15 %s >"%s" 2>&1' % (pkg, log)
         try:
             if banner:
                 buzz("update")
@@ -1244,8 +1276,14 @@ def deps_update(banner=True):
                 rc = os.system(cmd)
         except Exception:
             rc = 1
+        bad = (rc != 0) or _pip_log_bad(log)
+        _dep_fail[pkg] = bad
+        try:
+            os.remove(log)
+        except OSError:
+            pass
         if pkg == "yt-dlp":                          # yt-dlp decides if it ended well; a pip hiccup alone does not force a retry
-            ok = (rc == 0)
+            ok = not bad
     importlib.invalidate_caches()
     for d in _site_dirs():
         if d not in sys.path:
@@ -1273,9 +1311,16 @@ def maybe_update_deps():
 def cmd_update():
     before = dict((p, dep_version(p)) for p in DEPS_PKGS)
     deps_update(banner=False)
+    failed = False
     for p in DEPS_PKGS:
         a, b = before[p], dep_version(p)
-        print("%s: %s" % (p, (a + " \u2192 " + b) if (a and b and a != b) else ((b or "?") + " " + OK)))
+        if _dep_fail.get(p):      # it did not really update (no network...): NOT a check mark
+            failed = True
+            print("%s: %s \u2717" % (p, b or "?"))
+        else:
+            print("%s: %s" % (p, (a + " \u2192 " + b) if (a and b and a != b) else ((b or "?") + " " + OK)))
+    if failed:
+        fail(t("offline") if net_state() == "none" else t("updfail"))
 
 
 def has(c, prefixes):
@@ -2462,12 +2507,129 @@ def assemble(it, files, langs, title, tmp, dur, meta=None):
     return out, ("conv" if parts else "remux"), parts, checked
 
 
-def result_json(out, info):
+# --- Lock screen ---------------------------------------------------------------------------
+# Two independent signals, locked if EITHER says so:
+#   notify: Darwin state "com.apple.springboard.lockstate" (immediate; not a public API, iOS may stop answering it)
+#   file:   a file with Data Protection "complete" cannot be opened while locked (needs a passcode; ~10 s late)
+LOCK_PROBE = os.path.join(CACHE_DIR, "Viddya_lock.probe")
+_lk = {}
+
+
+def lock_arm():
+    """Creates the protected probe file. Only works while unlocked, so `get` calls it at the start."""
+    try:
+        import fcntl
+        if sys.platform not in ("ios", "darwin"):
+            return
+        if not os.path.exists(LOCK_PROBE):
+            with open(LOCK_PROBE, "wb") as fh:
+                fh.write(b"1")
+        with open(LOCK_PROBE, "rb") as fh:
+            fcntl.fcntl(fh.fileno(), 64, 1)          # F_SETPROTECTIONCLASS, class A (complete)
+    except Exception:
+        pass
+
+
+def lock_notify():
+    try:
+        import ctypes as c
+        libc = c.CDLL(None)
+        if "token" not in _lk:
+            libc.notify_register_check.argtypes = [c.c_char_p, c.POINTER(c.c_int)]
+            libc.notify_register_check.restype = c.c_uint32
+            tok = c.c_int(0)
+            if libc.notify_register_check(b"com.apple.springboard.lockstate", c.byref(tok)) != 0:
+                return None
+            _lk["token"] = tok.value
+        libc.notify_get_state.argtypes = [c.c_int, c.POINTER(c.c_uint64)]
+        libc.notify_get_state.restype = c.c_uint32
+        st = c.c_uint64(0)
+        if libc.notify_get_state(_lk["token"], c.byref(st)) != 0:
+            return None
+        return st.value != 0
+    except Exception:
+        return None
+
+
+def lock_file():
+    try:
+        import fcntl
+        with open(LOCK_PROBE, "rb") as fh:
+            fh.read(1)
+            return False if fcntl.fcntl(fh.fileno(), 63) == 1 else None   # F_GETPROTECTIONCLASS
+    except PermissionError:
+        return True
+    except Exception:
+        return None
+
+
+def is_locked():
+    return lock_notify() is True or lock_file() is True
+
+
+def lock_buzz():
+    """Strong vibration: three long system vibrations (Core Haptics does not play in the background)."""
+    if not CFG["haptics"]:
+        return
+    try:
+        at = _at()
+        for k in range(3):
+            at.AudioServicesPlaySystemSound(4095)
+            if k < 2:
+                time.sleep(.6)
+    except Exception:
+        pass
+
+
+def wait_unlock():
+    """(was locked, unattended). Does not wait; if locked it vibrates once and returns right away,
+    because Shortcuts does not always continue after a long wait on the lock screen."""
+    if not is_locked():
+        return False, False
+    lock_buzz()
+    return True, False
+
+
+def cmd_lock(seconds="0"):
+    """Diagnostic: one line every 2 s with both signals; vibrates once each time the state changes."""
+    try:
+        total = min(120, max(0, int(seconds)))
+    except ValueError:
+        total = 0
+    lock_arm()
+    name = {True: "locked", False: "unlocked", None: "?"}
+    t0, prev, rows = time.time(), None, []
+    while True:
+        el = int(time.time() - t0)
+        a, b = lock_notify(), lock_file()
+        now = a is True or b is True
+        rows.append("%3ds notify=%s file=%s" % (el, name[a], name[b]))
+        if prev is not None and now != prev:
+            buzz("tick", False, True)
+        prev = now
+        if el >= total:
+            break
+        report(TOTAL * el / total, "lock test %d/%d s" % (el, total), bump=True)
+        time.sleep(2)
+    print("\n".join(rows))
+
+
+def result_json(out, info, locked=False, unattended=False):
     """JSON that `get` prints at the end for the shortcut (one line)."""
+    from urllib.parse import quote
     real = os.path.realpath(out)
     res = dict(result_ok=True, abs_file_path=real, abs_file_title=os.path.basename(real),
-               rel_file_path=os.path.relpath(real, os.path.dirname(os.path.realpath(BASE))), GETINFO=info)
-    res["preview_on" if CFG["preview"] else "preview_off"] = True
+               rel_file_path=os.path.relpath(real, os.path.dirname(os.path.realpath(BASE))), get_info=info,
+               files_url="shareddocuments://" + quote(real))
+    # view_in_quicklook: only if Preview is on and the iPhone is unlocked; otherwise the key does NOT exist ("has no value").
+    if CFG["preview"] and not locked:
+        res["view_in_quicklook"] = True
+    # lock_state: "locked" only if it finished on the lock screen; unlocked -> the key does NOT exist, so in Shortcuts
+    # "has any value" = it was locked and "has no value" = it was not (a true/false boolean fits neither option well).
+    if locked:
+        res["lock_state"] = "locked"
+    if unattended:
+        res["unattended"] = True
     return json.dumps(res, ensure_ascii=False)
 
 
@@ -2475,6 +2637,7 @@ def cmd_get(sel, main, extras):
     d = load()
     it = d["items"][pick(sel, d["items"])]
     set_title("Viddya")
+    lock_arm()
     _xfer["bytes"] = int(it.get("size") or 0)
     _ctx.update(proc=t("p_scan"), item=d["title"], tmp="", waited=0)
     report(0, G_PROC + " " + t("init"))
@@ -2680,11 +2843,12 @@ def cmd_get(sel, main, extras):
     if checked and how != "kept":
         status = (t("already") if (not it["ok"] and not converted) else t("checked")) + " \u00b7 " + status
     size = "%.1f MB" % (os.path.getsize(out) / 1048576)
+    locked, unattended = wait_unlock()
     _hot[0] = ""
     set_title("Viddya")
     finish(" \u00b7 ".join([G_DONE + " " + t("done"), size] + ([hdr] if hdr else []) + [status] + (["audio: " + ", ".join(langs)] if langs else [])))
     info = " \u00b7 ".join([size] + ([hdr] if hdr else []) + [status] + (["audio: " + ", ".join(langs)] if langs else []))
-    print(result_json(out, info))
+    print(result_json(out, info, locked, unattended), flush=True)
     buzz("done", True)
 
 
@@ -2710,6 +2874,9 @@ def main():
         return
     if sys.argv[1:] == ["info"]:
         cmd_info()
+        return
+    if sys.argv[1:2] == ["lock"]:
+        cmd_lock(sys.argv[2] if len(sys.argv) > 2 else "0")
         return
     if len(sys.argv) < 3 and sys.argv[1:] != ["settings"]:
         fail(t("usage"))
