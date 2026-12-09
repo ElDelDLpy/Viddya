@@ -7,11 +7,9 @@
 #                                                               languages (nothing after "---" if there are not several): ONE analysis for everything
 #   python3 ~/Documents/Viddya/viddya.py langs "<line>"      -> available audio languages (empty if there are not several)
 #   python3 ~/Documents/Viddya/viddya.py get "<line>" "<main language>" "<line1,line2,...>"
-#         -> prints ONE JSON line: result_ok, abs_file_path, abs_file_title, rel_file_path (from ~/Documents), get_info (size, HDR, status),
+#         -> prints ONE JSON line: result_ok, abs_file_path, abs_file_title, rel_file_path (from ~/Documents), get_info (size, HDR, status), done_msg ("Done"/"Listo"),
 #            view_in_quicklook (true ONLY if the Preview setting is on and the iPhone is unlocked; otherwise the key is absent) and
-#            lock_state ("locked" ONLY if it finished with the iPhone locked; otherwise absent): "has any value" / "has no value" in Shortcuts. If the iPhone is locked when
-#            everything is ready, it vibrates once and prints the JSON right away (it does not wait for the unlock).
-#            Preview is then not applied (no view_in_quicklook).
+#            With lock_detect on, a locked iPhone makes `get` wait for the unlock before printing the JSON.
 #   python3 ~/Documents/Viddya/viddya.py lock [seconds]     -> tests the lock detection (lock/unlock the iPhone while it runs)
 #   python3 ~/Documents/Viddya/viddya.py haptic all|scan|ready|down|tick|conv|update|done|error|heat|crit|attn  -> tests the Taptic Engine
 #   python3 ~/Documents/Viddya/viddya.py settings [NN [MM]]  -> settings menu GENERATED HERE (the shortcut only shows it):
@@ -71,7 +69,8 @@ except OSError:
 #   thermal_warn : true (default) | false = off | WARNING only: if the iPhone is in thermal state serious/critical, the banner title
 #                  shows "Viddya ⚠︎ Hot serious" at any stage (analyzing, downloading, converting). It never pauses or stops anything.
 #                  Changed from Settings > Thermal warning in the shortcut.
-#   preview      : true (default) | false = the JSON at the end of `get` carries "view_in_quicklook": true (the shortcut opens Quick Look) or does not carry the key (it shows an alert instead).
+#   preview      : "files" (default, opens the Files app via shareddocuments) | "ashell" (a-Shell Get File + Quick Look) | "ios" (iOS Get File + Quick Look)
+#                  | "off". The JSON of `get` carries "preview_mode", plus "view_in_quicklook": true if not off and unlocked.
 #   codec        : "auto" (default) | "hevc" | "h264" = VIDEO codec to prefer WHEN a conversion is needed (already compatible video is
 #                  still copied as is). auto = HEVC, or H.264 when HDR/10 bits are dropped (keep_hdr off). hevc/h264 = that one
 #                  first, the other as a fallback. H.264 is never used for HDR or 10 bits while keep_hdr is on.
@@ -101,11 +100,14 @@ except OSError:
 #                  The banner shows "\u21c9 N" = downloads running right now. Changed from Settings > Parallel downloads.
 #   power_warn   : true (default) | false = off | WARNING only (never pauses anything): the banner title shows "Bat NN%" when the
 #                  battery is at 20% or less and unplugged, and "Eco" (Ahorro) when Low Power Mode is on. Settings > Power warning.
+#   lock_detect  : true (default) = if locked when the file is ready, it vibrates and WAITS | false = `get` ignores the lock screen when the file is ready, it vibrates
+#                  and WAITS for the unlock (up to attn_wait minutes, 3 vibrations every LOCK_EVERY s) before printing the JSON.
 # If the file is missing, corrupt or lacks keys, the default values are used and it is rewritten in full.
 CFG_DEFAULT = {"haptics": True, "haptic_mode": "auto", "lang": "auto", "keep_hdr": True,
-               "author_mode": "both", "metadata": "all", "show_free": True, "thermal_warn": True, "use_cache": True, "preview": True, "auto_update": True, "codec": "auto",
+               "author_mode": "both", "metadata": "all", "show_free": True, "thermal_warn": True, "use_cache": True, "preview": "files", "lock_detect": True, "auto_update": True, "codec": "auto",
                "net_warn": True, "block_cell": True, "attn_wait": 4, "power_warn": True, "frag_threads": 4, "parallel_dl": 4}
 CFG = dict(CFG_DEFAULT)
+PREVIEW_OPTIONS = ("off", "files", "ashell", "ios")
 ATTN_OPTIONS = (1, 2, 4, 8, 15, 30)
 PAR_OPTIONS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000)
 
@@ -127,6 +129,8 @@ def cfg_valid(k, v):
         return v in ("name", "handle", "both", "off")
     if k == "metadata":
         return v in ("off", "basic", "author", "extra", "all")
+    if k == "preview":
+        return v in PREVIEW_OPTIONS
     return isinstance(v, bool)
 
 
@@ -146,8 +150,11 @@ def cfg_load():
         raw = raw if isinstance(raw, dict) else {}
     except (OSError, ValueError):
         raw = {}
+    old = dict(raw)
+    if isinstance(raw.get("preview"), bool):      # older config: true/false
+        old["preview"] = "files" if raw["preview"] else "off"
     for k, d in CFG_DEFAULT.items():
-        CFG[k] = raw[k] if (k in raw and cfg_valid(k, raw[k])) else d
+        CFG[k] = old[k] if (k in old and cfg_valid(k, old[k])) else d
     if raw != CFG:
         cfg_save()
 
@@ -798,7 +805,8 @@ SETTINGS = (
     ("frag_threads", ("Parallel fragments", "Fragmentos paralelos"), ("1", "2", "4", "8", "16"), lambda: str(CFG["frag_threads"]), lambda v: CFG.__setitem__("frag_threads", int(v))),
     ("parallel_dl", ("Parallel downloads", "Descargas paralelas"), tuple(str(x) for x in PAR_OPTIONS), lambda: str(CFG["parallel_dl"]), lambda v: CFG.__setitem__("parallel_dl", int(v))),
     ("use_cache", ("Cache", "Cache"), ONOFF) + _bool("use_cache"),
-    ("preview", ("Preview", "Vista previa"), ONOFF) + _bool("preview"),
+    ("preview", ("Preview", "Vista previa"), PREVIEW_OPTIONS, lambda: CFG["preview"], lambda v: CFG.__setitem__("preview", v)),
+    ("lock_detect", ("Wait for unlock", "Esperar desbloqueo"), ONOFF) + _bool("lock_detect"),
     ("auto_update", ("Weekly updates", "Actualizacion semanal"), ONOFF) + _bool("auto_update"),
     ("codec", ("Video codec", "Codec de video"), ("auto", "hevc", "h264"), lambda: CFG["codec"], lambda v: CFG.__setitem__("codec", v)),
     ("keep_hdr", ("Keep HDR", "Mantener HDR"), ONOFF) + _bool("keep_hdr"),
@@ -808,21 +816,41 @@ SETTINGS = (
 )
 
 
+def pick_setting(sel):
+    """Index (1..n) of the chosen setting. The menu shows "Label: value" (no number); the old "NN Label: value" still works."""
+    sel = (sel or "").strip()
+    name = sel.split(": ", 1)[0].strip().lower()
+    for i, r in enumerate(SETTINGS, 1):
+        if name in (r[1][0].lower(), r[1][1].lower()):
+            return i
+    return pick_num(sel)
+
+
+def pick_option(opt, opts):
+    """Index (1..n) of the chosen option: by its text ("auto", "4", with or without the trailing check mark) or, for old
+    shortcuts, by the "NN text" number."""
+    txt = (opt or "").replace("\u2713", "").strip()
+    for i, o in enumerate(opts, 1):
+        if txt == str(o):
+            return i
+    return pick_num(opt)
+
+
 def cmd_settings(sel="", opt=""):
     global LANG
     L = lambda: 1 if LANG == "es" else 0
     if not sel:
-        print("\n".join("%02d %s: %s" % (i, r[1][L()], r[3]()) for i, r in enumerate(SETTINGS, 1)))
+        print("\n".join("%s: %s" % (r[1][L()], r[3]()) for r in SETTINGS))
         return
-    n = pick_num(sel)
+    n = pick_setting(sel)
     if not 1 <= n <= len(SETTINGS):
         fail(t("badsel"))
     key, label, opts, get, setv = SETTINGS[n - 1]
     if not opt:
         cur = get()
-        print("\n".join("%02d %s%s" % (i, o, " \u2713" if o == cur else "") for i, o in enumerate(opts, 1)))
+        print("\n".join("%s%s" % (o, " \u2713" if o == cur else "") for o in opts))
         return
-    m = pick_num(opt)
+    m = pick_option(opt, opts)
     if not 1 <= m <= len(opts):
         fail(t("badsel"))
     setv(opts[m - 1])
@@ -1070,7 +1098,7 @@ def attn_abort():
     w = _ctx.get("waited") or CFG["attn_wait"] * 60
     proc, item = _ctx.get("proc") or "", _ctx.get("item") or ""
     msg = t("abortmsg") % mmss(w)
-    print(json.dumps(dict(result_ok=False, state="aborted_unattended", waited_seconds=int(w), proc=proc, item=item,
+    print(json.dumps(dict(result_ok=False, state="aborted_unattended", lock_detection="on" if CFG["lock_detect"] else "off", waited_seconds=int(w), proc=proc, item=item,
                           unattended="\n".join([msg, proc, item])), ensure_ascii=False))
     if _ctx.get("tmp"):
         shutil.rmtree(_ctx["tmp"], ignore_errors=True)
@@ -2567,6 +2595,9 @@ def is_locked():
     return lock_notify() is True or lock_file() is True
 
 
+LOCK_EVERY = 4                 # seconds between the lock screen vibrations
+
+
 def lock_buzz():
     """Strong vibration: three long system vibrations (Core Haptics does not play in the background)."""
     if not CFG["haptics"]:
@@ -2582,12 +2613,26 @@ def lock_buzz():
 
 
 def wait_unlock():
-    """(was locked, unattended). Does not wait; if locked it vibrates once and returns right away,
-    because Shortcuts does not always continue after a long wait on the lock screen."""
-    if not is_locked():
+    """(was locked, unattended). With lock_detect on and the iPhone locked, waits for the unlock for up to attn_wait
+    minutes, with lock_buzz() (3 vibrations) every LOCK_EVERY seconds. Unlocked in time -> (False, False).
+    Time out -> (True, False): the file is kept and the JSON says "lock_state": "locked"."""
+    if not CFG["lock_detect"] or not is_locked():
         return False, False
-    lock_buzz()
-    return True, False
+    text = "Desbloquea y desliza \u2191" if LANG == "es" else "Unlock & swipe up"
+    t0 = time.time()
+    last_buzz = last_report = t0 - 60
+    while is_locked():
+        now = time.time()
+        if now - t0 >= CFG["attn_wait"] * 60:
+            return True, False
+        if now - last_report >= 3:
+            report(_u[0], text, bump=True)
+            last_report = now
+        if now - last_buzz >= LOCK_EVERY:
+            lock_buzz()
+            last_buzz = now
+        time.sleep(1)
+    return False, False
 
 
 def cmd_lock(seconds="0"):
@@ -2619,15 +2664,16 @@ def result_json(out, info, locked=False, unattended=False):
     from urllib.parse import quote
     real = os.path.realpath(out)
     res = dict(result_ok=True, abs_file_path=real, abs_file_title=os.path.basename(real),
-               rel_file_path=os.path.relpath(real, os.path.dirname(os.path.realpath(BASE))), get_info=info,
+               rel_file_path=os.path.relpath(real, os.path.dirname(os.path.realpath(BASE))), get_info=info, done_msg=t("done"),
                files_url="shareddocuments://" + quote(real))
     # view_in_quicklook: only if Preview is on and the iPhone is unlocked; otherwise the key does NOT exist ("has no value").
-    if CFG["preview"] and not locked:
+    res["preview_mode"] = CFG["preview"]      # "off" | "files" | "ashell" | "ios"
+    if CFG["preview"] != "off" and not locked:
         res["view_in_quicklook"] = True
-    # lock_state: "locked" only if it finished on the lock screen; unlocked -> the key does NOT exist, so in Shortcuts
-    # "has any value" = it was locked and "has no value" = it was not (a true/false boolean fits neither option well).
-    if locked:
-        res["lock_state"] = "locked"
+    # lock_detection: always "on" / "off". lock_state: "locked" / "unlocked", only with detection on (off = not checked).
+    res["lock_detection"] = "on" if CFG["lock_detect"] else "off"
+    if CFG["lock_detect"]:
+        res["lock_state"] = "locked" if locked else "unlocked"
     if unattended:
         res["unattended"] = True
     return json.dumps(res, ensure_ascii=False)
@@ -2637,7 +2683,8 @@ def cmd_get(sel, main, extras):
     d = load()
     it = d["items"][pick(sel, d["items"])]
     set_title("Viddya")
-    lock_arm()
+    if CFG["lock_detect"]:
+        lock_arm()
     _xfer["bytes"] = int(it.get("size") or 0)
     _ctx.update(proc=t("p_scan"), item=d["title"], tmp="", waited=0)
     report(0, G_PROC + " " + t("init"))
