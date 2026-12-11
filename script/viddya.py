@@ -11,6 +11,7 @@
 #         -> prints ONE JSON line: result_ok, abs_file_path, abs_file_title, rel_file_path (from ~/Documents), get_info (size, HDR, status), done_msg ("Done"/"Listo"),
 #            view_in_quicklook (true ONLY if the Preview setting is on and the iPhone is unlocked; otherwise the key is absent) and
 #            With unlock_wait on, a locked iPhone makes `get` wait for the unlock before printing the JSON.
+#            notify_title / notify_body = the final notification already composed (also when it aborts): the shortcut only shows them.
 #            Always (also when it aborts): waited_seconds and wait_msg = one line "pause + waited + (why) + saved/not saved" (e.g. "Waited 1:23 (unlock) · saved a.mp4 in Viddya/Downloads").
 #   python3 ~/Documents/Viddya/viddya.py lock [seconds]     -> tests the lock detection (lock/unlock the iPhone while it runs)
 #   python3 ~/Documents/Viddya/viddya.py haptic all|scan|ready|down|tick|conv|update|done|error|heat|crit|attn  -> tests the Taptic Engine
@@ -46,7 +47,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.1.5.27"
+VERSION = "0.1.5.29"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -107,8 +108,8 @@ except OSError:
 #                  cellular data while it is blocked. Settings > Block mobile data.
 #                  (Replaces the old "cell_data" on|off|min: the old key is dropped from the config file; the "min" mode no longer exists.)
 #   max_wait    : 4 (default) | 1 | 2 | 8 | 15 | 30 = minutes `get` waits when it NEEDS ATTENTION (the pause above): it vibrates ("attn",
-#                  3 long vibrations) every ATTN_EVERY (4) seconds; if nobody attends it in that time it aborts and prints a JSON with
-#                  "state": "aborted_unattended" and "unattended": "Waited ... and it was not attended; aborted the process of: ...".
+#                  3 long vibrations) every ATTN_EVERY (4) seconds; if nobody attends it in that time it aborts and prints
+#                  "VIDDYA_ERROR: Waited ... and it was not attended; aborted the process of: ..." (+ wait and site lines), like any error.
 #   (banner: the text line shows "\u25a6 N" = fragments being downloaded in parallel right now, only on HLS/DASH)
 #   frag_threads : 4 (default) | 1 | 2 | 8 | 16 = fragments downloaded in parallel (yt-dlp concurrent_fragment_downloads). Only HLS/DASH
 #                  (many small fragments) gain speed; a direct MP4 is unchanged. It is capped at 2 when the iPhone is in thermal state
@@ -1310,8 +1311,8 @@ def attn_abort():
     proc, item = _ctx.get("proc") or "", _ctx.get("item") or ""
     msg = t("abortmsg") % mmss(w)
     tot = max(int(w), wait_secs())
-    print(json.dumps(dict(result_ok=False, state="aborted_unattended", lock_detection="on" if CFG["unlock_wait"] else "off", waited_seconds=tot, wait_msg=wait_msg(None, tot), site=site_line(), proc=proc, item=item,
-                          unattended="\n".join([msg, proc, item]), abs_file_path="", abs_file_title="", rel_file_path="", get_info="", done_msg="", files_url="", preview_mode=""), ensure_ascii=False))
+    # Same channel as fail(): the shortcut's "contains VIDDYA_ERROR:" check shows it and stops (no separate JSON branch needed).
+    print("VIDDYA_ERROR: " + "\n".join(x for x in ("\n".join([msg, proc, item]), wait_msg(None, tot), site_line()) if x), flush=True)
     if _ctx.get("tmp"):
         shutil.rmtree(_ctx["tmp"], ignore_errors=True)
     _hot[0] = ""
@@ -3128,6 +3129,9 @@ def result_json(out, info, locked=False, unattended=False):
     res["waited_seconds"] = wait_secs()
     res["wait_msg"] = wait_msg(real)
     res["site"] = site_line()
+    # Ready-made notification (shortcut 0.0.24+): title and body exactly as the shortcut used to compose them with a Text action.
+    res["notify_title"] = "\u2713 " + t("done")
+    res["notify_body"] = "\n".join(x for x in ("\u2750 " + res["rel_file_path"], info, res["wait_msg"], res["site"]) if x)
     return json.dumps(res, ensure_ascii=False)
 
 
