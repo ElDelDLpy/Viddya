@@ -4,6 +4,7 @@
 #     -l en|es                    message language
 #     --haptic auto|core|system   vibration mode (overrides haptic_mode in config.json); e.g.: viddya.py --haptic system get ...
 #   python3 ~/Documents/Viddya/viddya.py list  URL            -> list of formats (one line per option), then a line "---", then the audio
+#                                                               (with --json before `list`: {"title", "formats", "audio", "extras"})
 #                                                               languages (nothing after "---" if there are not several): ONE analysis for everything
 #   python3 ~/Documents/Viddya/viddya.py langs "<line>"      -> available audio languages (empty if there are not several)
 #   python3 ~/Documents/Viddya/viddya.py get "<line>" "<main language>" "<line1,line2,...>"
@@ -45,7 +46,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.1.5.19"
+VERSION = "0.1.5.27"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -71,8 +72,8 @@ except OSError:
 #   show_free    : true = shows the free space (GB) as the last line of the format menu title | false = hides it
 #   show_ram     : false (default) | true = the banner text line shows the free RAM of the whole iPhone / total RAM, e.g.
 #                  "\u25a4 2.1/5.6 GB" (shorter if it does not fit). Estimate: free + inactive pages. Settings > Show free RAM.
-#   show_title   : false (default) | true = during `get` the banner title shows the original title of the video on one line,
-#                  cut with "\u2026" if it does not fit. Settings > Show title.
+#   show_title   : "list" (default) | "off" | "download" | "both" = where the original title of the video is shown: the format
+#                  menu title (list), the banner title during `get` (download). Settings > Show title.
 #   show_ffmpeg      : true (default) | false = while ffmpeg converts, the banner text line shows the encoder, ffmpeg's real speed
 #                  (x times the video's duration) and the codec of the source, e.g. "hevc-vt 1.8x vp9" (shorter if it does not
 #                  fit; false = only the encoder). Settings > Show ffmpeg details.
@@ -122,9 +123,10 @@ except OSError:
 # If the file is missing, corrupt or lacks keys, the default values are used and it is rewritten in full.
 CFG_DEFAULT = {"haptics": True, "haptic_mode": "auto", "lang": "shortcut", "keep_hdr": True,
                "author_mode": "both", "metadata": "all", "show_free": True, "show_site": False, "heat_warn": True, "analysis_cache": True, "preview": "files", "unlock_wait": True, "auto_update": True, "codec": "auto",
-               "cell_warn": True, "block_cell": True, "max_wait": 4, "battery_warn": True, "frag_threads": 4, "parallel_dl": 4, "show_ram": False, "show_title": False, "show_ffmpeg": True, "dl_cache": True}
+               "cell_warn": True, "block_cell": True, "max_wait": 4, "battery_warn": True, "frag_threads": 4, "parallel_dl": 4, "show_ram": False, "show_title": "list", "show_ffmpeg": True, "dl_cache": True}
 CFG = dict(CFG_DEFAULT)
 PREVIEW_OPTIONS = ("off", "files", "ashell", "ios")
+TITLE_OPTIONS = ("off", "list", "download", "both")
 ATTN_OPTIONS = (1, 2, 4, 8, 15, 30)
 PAR_OPTIONS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000)
 
@@ -148,6 +150,8 @@ def cfg_valid(k, v):
         return v in ("off", "basic", "author", "extra", "all")
     if k == "preview":
         return v in PREVIEW_OPTIONS
+    if k == "show_title":
+        return v in TITLE_OPTIONS
     return isinstance(v, bool)
 
 
@@ -170,6 +174,8 @@ def cfg_load():
     old = dict(raw)
     if isinstance(raw.get("preview"), bool):      # older config: true/false
         old["preview"] = "files" if raw["preview"] else "off"
+    if isinstance(raw.get("show_title"), bool):   # older config: true/false
+        old["show_title"] = "download" if raw["show_title"] else "list"
     for k, d in CFG_DEFAULT.items():
         CFG[k] = old[k] if (k in old and cfg_valid(k, old[k])) else d
     if raw != CFG:
@@ -320,10 +326,11 @@ def list_head(info, url=""):
         head = nm + ", " + hh
     else:
         head = nm
-    title = safe_title(info.get("title"), HEAD_TITLE_MAX, True)
-    out = (G_AUTHOR + " " + head + "\n" + G_TITLE + " " + title) if head else (G_TITLE + " " + title)
+    lines = [G_AUTHOR + " " + head] if head else []
+    if CFG["show_title"] in ("list", "both"):
+        lines.append(G_TITLE + " " + safe_title(info.get("title"), HEAD_TITLE_MAX, True))
     site = site_host(info, url) if CFG["show_site"] else ""
-    return out + (("\n" + G_SITE + " " + site) if site else "")
+    return "\n".join(lines + ([G_SITE + " " + site] if site else []))
 
 
 def unique_path(path):
@@ -889,7 +896,7 @@ SETTINGS = (
     ("author_mode", ("Author in list", "Autor en lista"), ("name", "handle", "both", "off"), lambda: CFG["author_mode"], lambda v: CFG.__setitem__("author_mode", v)),
     ("metadata", ("Metadata", "Metadatos"), ("off", "basic", "author", "extra", "all"), lambda: CFG["metadata"], lambda v: CFG.__setitem__("metadata", v)),
     ("show_free", ("Show free space", "Mostrar espacio libre"), ONOFF) + _bool("show_free"),
-    ("show_title", ("Show title", "Mostrar t\u00edtulo"), ONOFF) + _bool("show_title"),
+    ("show_title", ("Show title", "Mostrar t\u00edtulo"), TITLE_OPTIONS, lambda: CFG["show_title"], lambda v: CFG.__setitem__("show_title", v)),
     ("show_site", ("Show site", "Mostrar sitio"), ONOFF) + _bool("show_site"),
     ("show_ram", ("Show free RAM", "Mostrar RAM libre"), ONOFF) + _bool("show_ram"),
     ("show_ffmpeg", ("Show ffmpeg details", "Mostrar detalles de ffmpeg"), ONOFF) + _bool("show_ffmpeg"),
@@ -1048,7 +1055,7 @@ _LOOK = str.maketrans("'\"()?!&#*|$<>;{}[]~`\\", "\u2019\u201d\u2768\u2769\uff1f
 
 
 def set_video(raw):
-    _video[0] = clean(str(raw or "").translate(_LOOK)) if CFG["show_title"] else ""
+    _video[0] = clean(str(raw or "").translate(_LOOK)) if CFG["show_title"] in ("download", "both") else ""
     _video[1] = time.time()
 
 
@@ -1922,6 +1929,9 @@ def dlc_clean(everything=False):
             pass
 
 
+JSON_OUT = False  # --json (shortcut 0.0.23+): `list` prints one JSON line; without it, the old text format
+
+
 def cmd_list(url):
     url = clean_url(decode_arg(url))
     set_title()
@@ -1969,8 +1979,14 @@ def cmd_list(url):
     fb = free_bytes() if CFG["show_free"] else None
     nl = net_line()
     head = list_head(info, url) + (("\n" + nl) if nl else "") + (("\n" + G_FREE + " " + t("freegb") % ("%.1f" % (fb / 1e9))) if fb else "")  # free space (GB, like iOS) as the last line of the menu title
-    out.append("===" + head)  # last line: author + original title for the shortcut's menus ("=" never appears in a safe text)
-    print("\n".join(out))
+    out.append("===" + head.lstrip("\n"))  # last line: author + original title for the shortcut's menus ("=" never appears in a safe text)
+    if JSON_OUT:
+        cut = out.index("---")
+        audio = out[cut + 1:-1]
+        extras = {a: [b for b in audio if b != a] for a in audio}  # extras menu: every language except the chosen main one
+        print(json.dumps(dict(title=head.lstrip("\n"), formats=out[:cut], audio=audio, extras=extras), ensure_ascii=False))
+    else:
+        print("\n".join(out))
     buzz("ready", True)
 
 
@@ -2746,6 +2762,12 @@ def hdr_change(a, b):
     return nb if (not na or na == nb) else "%s %s %s" % (na, G_TO, nb)
 
 
+def hdr_short(x):
+    """"HLG 10-bit -> SDR 8-bit" (with the arrow glyph) becomes "HLG10->SDR8"; "HDR10 10-bit" becomes "HDR10"."""
+    x = re.sub(r"HDR10(?= \d)", "HDR", x)
+    return re.sub(r" (\d+)-bit", r"\1", x).replace(" %s " % G_TO, G_TO)
+
+
 _vid = {}
 
 
@@ -3125,7 +3147,7 @@ def cmd_get(sel, main, extras):
     title = safe_title(d["title"], FILE_MAX)
 
     langs = []
-    for tok in [first_token(main)] + [first_token(x) for x in (extras or "").split(",")]:
+    for tok in [first_token(main)] + [first_token(x) for x in re.split(r"[,\n]", extras or "")]:
         if tok and tok in d["langs"] and tok not in langs:
             langs.append(tok)
 
@@ -3199,6 +3221,7 @@ def cmd_get(sel, main, extras):
     results = [None] * n
     hits = set()           # tracks that came from the download cache
     lock = threading.Lock()
+    retry403 = threading.Lock()
 
     def download_one(i):
         fid, ok, kind = streams[i]
@@ -3244,8 +3267,24 @@ def cmd_get(sel, main, extras):
                 except Exception:
                     info = None
             if info is None:
-                with yt.YoutubeDL(opts) as y:
-                    info = y.extract_info(url, download=True)
+                try:
+                    with yt.YoutubeDL(opts) as y:
+                        info = y.extract_info(url, download=True)
+                except Exception as e:
+                    if "403" not in str(e):
+                        raise
+                    # 403 with several tracks at once: the failed ones retry ONE AT A TIME, after a pause, with new links
+                    with retry403:
+                        for k in (1, 2, 3):
+                            time.sleep(5 * k)
+                            gate()
+                            try:
+                                with yt.YoutubeDL(opts) as y:
+                                    info = y.extract_info(url, download=True)
+                                break
+                            except Exception as e2:
+                                if k == 3 or "403" not in str(e2):
+                                    raise
             path = (info.get("requested_downloads") or [{}])[0].get("filepath") or (glob.glob(os.path.join(tmp, "s%d.*" % i)) or [None])[0]
             results[i] = (path, kind, info)
             s_["frac"] = 1.0
@@ -3359,20 +3398,26 @@ def cmd_get(sel, main, extras):
               "conv": t("converted") + ((": " + ", ".join(conv_parts)) if conv_parts else "")}[how]
     if checked and how != "kept":
         status = (t("already") if (not it["ok"] and not converted) else t("checked")) + " \u00b7 " + status
-    if hits:
-        status += " \u00b7 %s %s %d/%d" % (G_CACHE, t("cached"), len(hits), n)
     size = "%.1f MB" % (os.path.getsize(out) / 1048576)
     locked, unattended = wait_unlock()
     _hot[0] = ""
     set_title("Viddya")
-    finish(" \u00b7 ".join([G_OK + " " + t("done"), size] + ([hdr] if hdr else []) + [status] + (["audio: " + ", ".join(langs)] if langs else [])))
-    info = " \u00b7 ".join([size] + ([hdr] if hdr else []) + [status] + (["audio: " + ", ".join(langs)] if langs else []))
+    head = " ".join([size] + ([G_HDR + hdr_short(hdr)] if hdr else []))
+    mark = {"conv": G_CONV, "kept": G_WARN}.get(how)
+    audio = G_LANG + " " + ",".join(langs) if langs else ""
+    banner = " ".join([G_OK, head] + ([mark] if mark else []))
+    if audio and len((banner + " " + audio).replace("\ufe0e", "")) <= 30:     # languages go only if they fit
+        banner += " " + audio
+    finish(banner)
+    info = "\n".join([head, (mark or "\uff1d") + " " + status]
+                     + (["%s %s %d/%d" % (G_CACHE, t("cached"), len(hits), n)] if hits else [])
+                     + ([audio] if audio else []))
     print(result_json(out, info, locked, unattended), flush=True)
     buzz("done", True)
 
 
 def main():
-    global LANG, MODE_OVERRIDE
+    global LANG, MODE_OVERRIDE, JSON_OUT
     a = sys.argv[1:]
     while len(a) >= 2 and a[0] in ("-l", "--lang", "--haptic"):
         if a[0] == "--haptic":
@@ -3381,6 +3426,9 @@ def main():
         else:
             LANG = "es" if a[1].lower().startswith("es") else "en"
         a = a[2:]
+    if a[:1] == ["--json"]:
+        JSON_OUT = True
+        a = a[1:]
     if CFG["lang"] in ("en", "es"):
         LANG = CFG["lang"]
     hap_sync()
