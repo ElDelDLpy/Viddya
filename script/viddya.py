@@ -9,7 +9,8 @@
 #   python3 ~/Documents/Viddya/viddya.py get "<line>" "<main language>" "<line1,line2,...>"
 #         -> prints ONE JSON line: result_ok, abs_file_path, abs_file_title, rel_file_path (from ~/Documents), get_info (size, HDR, status), done_msg ("Done"/"Listo"),
 #            view_in_quicklook (true ONLY if the Preview setting is on and the iPhone is unlocked; otherwise the key is absent) and
-#            With lock_detect on, a locked iPhone makes `get` wait for the unlock before printing the JSON.
+#            With unlock_wait on, a locked iPhone makes `get` wait for the unlock before printing the JSON.
+#            Always (also when it aborts): waited_seconds and wait_msg = one line "pause + waited + (why) + saved/not saved" (e.g. "Waited 1:23 (unlock) · saved a.mp4 in Viddya/Downloads").
 #   python3 ~/Documents/Viddya/viddya.py lock [seconds]     -> tests the lock detection (lock/unlock the iPhone while it runs)
 #   python3 ~/Documents/Viddya/viddya.py haptic all|scan|ready|down|tick|conv|update|done|error|heat|crit|attn  -> tests the Taptic Engine
 #   python3 ~/Documents/Viddya/viddya.py settings [NN [MM]]  -> settings menu GENERATED HERE (the shortcut only shows it):
@@ -29,9 +30,11 @@
 #   python3 ~/Documents/Viddya/viddya.py info     -> free space (iOS figure and statvfs), memory available, device model/RAM and hardware decoders
 #   python3 ~/Documents/Viddya/viddya.py version  -> prints the version
 #   python3 ~/Documents/Viddya/viddya.py update   -> updates pip and yt-dlp right now and prints their versions
+#   python3 ~/Documents/Viddya/viddya.py shortcut VERSION -> compares the shortcut's VERSION with shortcut/version.json of the repo and prints ONE JSON line:
+#                   {"state": "update", "version": ..., "notes": ...} | {"state": "ok", "version": ...} | {"state": "fail", "msg": "no connection"...}
 #   URL for `list` and the 3 arguments of `get`: the shortcut sends them as "b64:" + Base64 (so quotes, $ or ` coming from the
 #                   site never reach the shell as such); without the "b64:" prefix they are used as is (older shortcuts).
-import sys, os, re, json, glob, shutil, time, copy, threading, subprocess, atexit, unicodedata, warnings
+import sys, os, re, json, glob, shutil, time, copy, threading, subprocess, atexit, unicodedata, warnings, hashlib
 # In Execute Long Command stderr is merged into the output the shortcut parses: a stray Python warning would corrupt the JSON.
 warnings.filterwarnings("ignore")
 os.environ.setdefault("PYTHONWARNINGS", "ignore")
@@ -42,7 +45,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.1.5"
+VERSION = "0.1.5.19"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -57,7 +60,7 @@ except OSError:
 #   haptics  : true/false  vibration at each stage (also: viddya.py haptics on|off|toggle|status)
 #   haptic_mode : "auto" (Core Haptics and, if it fails, system haptics) | "core" (Core Haptics only, no fallback)
 #                 | "system" (system haptics only) -- also: viddya.py haptics auto|core|system
-#   lang     : "auto" (uses the shortcut's -l) | "en" | "es"
+#   lang     : "shortcut" (uses the shortcut's -l) | "en" | "es"
 #   keep_hdr : true = keeps 10 bits and HDR when converting | false = always converts to 8 bits (no tone mapping)
 #   author_mode  : "both" (default: "Name, @user") | "name" (profile name) | "handle" (@username, falls back to the name) | "off" (hides the author line) -- only the format menu title
 #   metadata     : what is written inside the file:
@@ -66,9 +69,18 @@ except OSError:
 #                  | "extra" = basic + hidden tags Files does not show (composer = @user, date, description = original caption)
 #                  | "all" (default) = author + extra
 #   show_free    : true = shows the free space (GB) as the last line of the format menu title | false = hides it
-#   thermal_warn : true (default) | false = off | WARNING only: if the iPhone is in thermal state serious/critical, the banner title
-#                  shows "Viddya ⚠︎ Hot serious" at any stage (analyzing, downloading, converting). It never pauses or stops anything.
-#                  Changed from Settings > Thermal warning in the shortcut.
+#   show_ram     : false (default) | true = the banner text line shows the free RAM of the whole iPhone / total RAM, e.g.
+#                  "\u25a4 2.1/5.6 GB" (shorter if it does not fit). Estimate: free + inactive pages. Settings > Show free RAM.
+#   show_title   : false (default) | true = during `get` the banner title shows the original title of the video on one line,
+#                  cut with "\u2026" if it does not fit. Settings > Show title.
+#   show_ffmpeg      : true (default) | false = while ffmpeg converts, the banner text line shows the encoder, ffmpeg's real speed
+#                  (x times the video's duration) and the codec of the source, e.g. "hevc-vt 1.8x vp9" (shorter if it does not
+#                  fit; false = only the encoder). Settings > Show ffmpeg details.
+#   show_site    : false (default) | true = shows the site the file comes from (e.g. "youtube.com"): a line in the format menu title, the
+#                  banner title during `get`, a page of the Wi-Fi pause and the "site" key of the JSON (empty if off or unknown)
+#   heat_warn : true (default) | false = off | WARNING only: if the iPhone is in thermal state serious/critical, the banner title
+#                  shows "Viddya ♨︎ Hot serious" at any stage (analyzing, downloading, converting). It never pauses or stops anything.
+#                  Changed from Settings > Heat warning in the shortcut.
 #   preview      : "files" (default, opens the Files app via shareddocuments) | "ashell" (a-Shell Get File + Quick Look) | "ios" (iOS Get File + Quick Look)
 #                  | "off". The JSON of `get` carries "preview_mode", plus "view_in_quicklook": true if not off and unlocked.
 #   codec        : "auto" (default) | "hevc" | "h264" = VIDEO codec to prefer WHEN a conversion is needed (already compatible video is
@@ -76,20 +88,25 @@ except OSError:
 #                  first, the other as a fallback. H.264 is never used for HDR or 10 bits while keep_hdr is on.
 #   auto_update  : true (default) | false = once a week, at the start of `list`, updates pip and yt-dlp (pip install -U) in
 #                  silence. If there is no network it just tries again later. Changed from Settings > Weekly updates.
-#   use_cache    : true (default) | false = `list` reuses the last analysis of the SAME url instead of querying the site again
+#   analysis_cache    : true (default) | false = `list` reuses the last analysis of the SAME url instead of querying the site again
 #                  (only if it is recent, see LIST_CACHE_MAX_AGE, and the video is not a live stream). With it off, every
 #                  `list` queries the site. Also: viddya.py haptics cache on|off|toggle|status|list
-#   net_warn     : true (default) | false = WARNING only: with cellular data (and mobile data NOT blocked) the banner title shows
+#   dl_cache     : true (default) | false = download cache of 24 h: the tracks `get` downloads (video, each audio language) are kept in
+#                  Cache/Dl/ and reused if the SAME video asks for the SAME format again within 24 h (another language, another
+#                  quality's audio, a new conversion...). If every track is saved, `get` does not use the network at all. It is a
+#                  hard link of the downloaded file (no extra space while it exists). Entries older than 24 h, or beyond DLC_MAX_BYTES
+#                  (oldest first), are deleted at the start of every `get`; turning it off deletes everything. Settings > Download cache.
+#   cell_warn     : true (default) | false = WARNING only: with cellular data (and mobile data NOT blocked) the banner title shows
 #                  "\u21c5 Cell" in the phases that use the network, only if the download is heavy (see CELL_WARN_MB). (The "waits for
 #                  Wi-Fi" notice of block_cell and "no connection" are not warnings: they always show.) `list`/`get` stop at once
-#                  with "no connection". Settings > Network warning.
+#                  with "no connection". Settings > Mobile data warning.
 #   block_cell   : true (default) | false = BLOCK mobile data in `get`: with cellular data `get` PAUSES (before analyzing/downloading,
-#                  or in the middle if the iPhone switches to cellular): the banner only says "Connect to Wi-Fi" and it continues by
+#                  or in the middle if the iPhone switches to cellular): the banner says "Connect to Wi-Fi" and rotates a hint (turn off the block in Config) and it continues by
 #                  itself when Wi-Fi/Ethernet is back. false = downloads normally on cellular data. The weekly update also skips
 #                  cellular data while it is blocked. Settings > Block mobile data.
 #                  (Replaces the old "cell_data" on|off|min: the old key is dropped from the config file; the "min" mode no longer exists.)
-#   attn_wait    : 4 (default) | 1 | 2 | 8 | 15 | 30 = minutes `get` waits when it NEEDS ATTENTION (the pause above): it vibrates ("attn",
-#                  medium) every ATTN_EVERY seconds; if nobody attends it in that time it aborts and prints a JSON with
+#   max_wait    : 4 (default) | 1 | 2 | 8 | 15 | 30 = minutes `get` waits when it NEEDS ATTENTION (the pause above): it vibrates ("attn",
+#                  3 long vibrations) every ATTN_EVERY (4) seconds; if nobody attends it in that time it aborts and prints a JSON with
 #                  "state": "aborted_unattended" and "unattended": "Waited ... and it was not attended; aborted the process of: ...".
 #   (banner: the text line shows "\u25a6 N" = fragments being downloaded in parallel right now, only on HLS/DASH)
 #   frag_threads : 4 (default) | 1 | 2 | 8 | 16 = fragments downloaded in parallel (yt-dlp concurrent_fragment_downloads). Only HLS/DASH
@@ -98,14 +115,14 @@ except OSError:
 #   parallel_dl  : 4 (default) | 1 ... 1000 = tracks downloaded AT THE SAME TIME (video + audio languages of one video; playlists later).
 #                  The real number is never above the tracks that exist, and it is capped at 2 when the iPhone is hot or low on memory.
 #                  The banner shows "\u21c9 N" = downloads running right now. Changed from Settings > Parallel downloads.
-#   power_warn   : true (default) | false = off | WARNING only (never pauses anything): the banner title shows "Bat NN%" when the
-#                  battery is at 20% or less and unplugged, and "Eco" (Ahorro) when Low Power Mode is on. Settings > Power warning.
-#   lock_detect  : true (default) = if locked when the file is ready, it vibrates and WAITS | false = `get` ignores the lock screen when the file is ready, it vibrates
-#                  and WAITS for the unlock (up to attn_wait minutes, 3 vibrations every LOCK_EVERY s) before printing the JSON.
+#   battery_warn   : true (default) | false = off | WARNING only (never pauses anything): the banner title shows "Bat NN%" when the
+#                  battery is at 20% or less and unplugged, and "Eco" (Ahorro) when Low Power Mode is on. Settings > Battery warning.
+#   unlock_wait  : true (default) = if locked when the file is ready, it vibrates and WAITS | false = `get` ignores the lock screen when the file is ready, it vibrates
+#                  and WAITS for the unlock (up to max_wait minutes, 3 vibrations every ATTN_EVERY s) before printing the JSON.
 # If the file is missing, corrupt or lacks keys, the default values are used and it is rewritten in full.
-CFG_DEFAULT = {"haptics": True, "haptic_mode": "auto", "lang": "auto", "keep_hdr": True,
-               "author_mode": "both", "metadata": "all", "show_free": True, "thermal_warn": True, "use_cache": True, "preview": "files", "lock_detect": True, "auto_update": True, "codec": "auto",
-               "net_warn": True, "block_cell": True, "attn_wait": 4, "power_warn": True, "frag_threads": 4, "parallel_dl": 4}
+CFG_DEFAULT = {"haptics": True, "haptic_mode": "auto", "lang": "shortcut", "keep_hdr": True,
+               "author_mode": "both", "metadata": "all", "show_free": True, "show_site": False, "heat_warn": True, "analysis_cache": True, "preview": "files", "unlock_wait": True, "auto_update": True, "codec": "auto",
+               "cell_warn": True, "block_cell": True, "max_wait": 4, "battery_warn": True, "frag_threads": 4, "parallel_dl": 4, "show_ram": False, "show_title": False, "show_ffmpeg": True, "dl_cache": True}
 CFG = dict(CFG_DEFAULT)
 PREVIEW_OPTIONS = ("off", "files", "ashell", "ios")
 ATTN_OPTIONS = (1, 2, 4, 8, 15, 30)
@@ -114,7 +131,7 @@ PAR_OPTIONS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000)
 
 def cfg_valid(k, v):
     if k == "lang":
-        return v in ("auto", "en", "es")
+        return v in ("shortcut", "en", "es")
     if k == "haptic_mode":
         return v in ("auto", "core", "system")
     if k == "codec":
@@ -123,7 +140,7 @@ def cfg_valid(k, v):
         return type(v) is int and v in (1, 2, 4, 8, 16)
     if k == "parallel_dl":
         return type(v) is int and v in PAR_OPTIONS
-    if k == "attn_wait":
+    if k == "max_wait":
         return type(v) is int and v in ATTN_OPTIONS
     if k == "author_mode":
         return v in ("name", "handle", "both", "off")
@@ -161,14 +178,20 @@ def cfg_load():
 
 cfg_load()
 
-OK = "\u2713"
-UNK = OK + "?"
-CONV = "\u21bb"
-G_AUTHOR, G_TITLE, G_FREE = "\u25ce", "\u25b7", "\u26c1"
+# --- Glyphs: ONE definition per idea, reused by the banner, the lists and the settings menu (\ufe0e = text style, never a color emoji) ---
+G_OK, G_UNK, G_FAIL = "\u2713", "\u2713?", "\u2715"
+G_SCAN, G_DOWN, G_CONV, G_PROC, G_TIME = "\u2315", "\u2913", "\u21bb", "\u2699\ufe0e", "\u25f7"
+G_PAUSE, G_BLOCK, G_CACHE = "\u23f8\ufe0e", "\u2298", "\u26c3"
+G_WARN, G_HEAT, G_CHG, G_DIS = "\u26a0\ufe0e", "\u2668\ufe0e", "\u26a1\ufe0e", "\u25be"
+G_WIFI, G_ETH, G_CELL = "\u224b", "\u21c4", "\u21c5"
+G_FRAG, G_PAR, G_RAM = "\u25a6", "\u21c9", "\u25a4"
+G_AUTHOR, G_TITLE, G_FREE, G_SITE = "\u25ce", "\u25b7", "\u26c1", "\u2302"
+G_LANG, G_HAPTIC, G_PREVIEW, G_UPDATE, G_HDR, G_INFO = "\u6587A", "\u223f", "\u2750", "\u2912", "\u2600\ufe0e", "\u2139\ufe0e"
+G_STAR, G_TO, G_PATH = "\u2605", "\u2192", "\u25b8"
 CACHE = os.path.join(CACHE_DIR, "Viddya_cache.json")
 INFO = os.path.join(CACHE_DIR, "Viddya_info.json")
 INFO_MAX_AGE = 600  # seconds; after that the links may have expired and the video is analyzed again
-# `list` (with use_cache on) is stricter than `get`: the age always counts from the REAL extraction (a cache hit never
+# `list` (with analysis_cache on) is stricter than `get`: the age always counts from the REAL extraction (a cache hit never
 # renews it), so a hit must leave time to choose in the shortcut's menus before `get` would have to analyze again.
 LIST_CACHE_MAX_AGE = INFO_MAX_AGE - 180
 
@@ -199,14 +222,18 @@ TXT = {
     "check":  ("Checking file", "Revisando archivo"),
     "checked": ("checked", "revisado"),
     "already": ("already compatible", "ya era compatible"),
+    "cached": ("From cache", "Desde cache"),
     "kept":   ("conversion failed, original kept", "no se pudo convertir, se conservo el original"),
     "convfail": ("could not convert; files kept in", "no se pudo convertir; archivos conservados en"),
     "hot":    ("Hot", "Caliente"),
     "freegb": ("%s GB free", "%s GB libres"),
     "nospace": ("not enough space: needs ~%s GB, %s GB free", "no hay espacio: se necesitan ~%s GB, hay %s GB libres"),
     "offline": ("no connection", "sin conexion"),
+    "nodata": ("No data", "Sin datos"),
     "pausetitle": ("Connect to Wi-Fi", "Con\u00e9ctate a Wi-Fi"),
     "pausetxt": ("Paused \u00b7 auto-resumes", "Pausado \u00b7 reanuda solo"),
+    "pausehint1": ("or turn off mobile data block", "o desactiva bloqueo de datos"),
+    "pausehint2": ("in Config " + G_PATH + " Block mobile data", "en Config " + G_PATH + " Bloquear datos m\u00f3viles"),
     "bat":    ("Bat", "Bat"),
     "eco":    ("Eco", "Ahorro"),
     "cell":   ("Cell", "Datos"),
@@ -216,6 +243,12 @@ TXT = {
     "ready":  ("Ready \u00b7 waiting for you", "Listo \u00b7 te espero"),
     "p_scan": ("Analysis", "An\u00e1lisis"),
     "p_down": ("Download", "Descarga"),
+    "w_none": ("No wait", "Sin espera"),
+    "w_wait": ("Waited %s", "Esper\u00e9 %s"),
+    "w_net": ("Wi-Fi", "Wi-Fi"),
+    "w_unlock": ("unlock", "desbloqueo"),
+    "w_saved": ("saved %s in %s", "se guard\u00f3 %s en %s"),
+    "w_nosave": ("nothing saved", "no se guard\u00f3 nada"),
     "abortmsg": ("Waited %s and it was not attended; aborted the process of:", "Se esper\u00f3 durante %s y no se atendi\u00f3; se abort\u00f3 el proceso de:"),
 }
 
@@ -261,7 +294,21 @@ def safe_title(raw, maxlen=FILE_MAX, ell=False, maxbytes=FILE_MAX_BYTES):
     return (s + "\u2026") if ell else (s or "video")
 
 
-def list_head(info):
+def site_host(info=None, url=""):
+    """Site the file comes from (\"youtube.com\"): the domain of the page, without www/m. \"\" if it cannot be told."""
+    from urllib.parse import urlparse
+    h = ""
+    try:
+        if isinstance(info, dict):
+            h = info.get("webpage_url_domain") or urlparse(info.get("webpage_url") or "").hostname or ""
+        if not h:
+            h = urlparse(url or "").hostname or ""
+    except Exception:
+        h = ""
+    return re.sub(r"[^a-z0-9.\-]", "", re.sub(r"^(www|m|mobile)\.", "", h.lower()))[:30]
+
+
+def list_head(info, url=""):
     mode, name, hd = CFG["author_mode"], pick_author(info), pick_handle(info)
     nm = safe_title(name, HEAD_AUTHOR_MAX, True) if any(ch.isalnum() for ch in name) else ""
     hh = ("@" + safe_title(hd, 20, True)) if any(ch.isalnum() for ch in hd) else ""
@@ -274,7 +321,9 @@ def list_head(info):
     else:
         head = nm
     title = safe_title(info.get("title"), HEAD_TITLE_MAX, True)
-    return (G_AUTHOR + " " + head + "\n" + G_TITLE + " " + title) if head else (G_TITLE + " " + title)
+    out = (G_AUTHOR + " " + head + "\n" + G_TITLE + " " + title) if head else (G_TITLE + " " + title)
+    site = site_host(info, url) if CFG["show_site"] else ""
+    return out + (("\n" + G_SITE + " " + site) if site else "")
 
 
 def unique_path(path):
@@ -384,8 +433,9 @@ AHAP_DEF = dict(
     heat=[("c", 0, .55, .90, .30, [(0, .10), (.45, 1), (.55, 0)], [(0, 0), (.55, .60)])],
     crit=[("c", 0, .18, .85, .05, [(0, 1), (.18, .8)]),
           ("c", .30, .18, .85, .05, [(0, 1), (.18, .8)])],
-    attn=[("c", 0, .26, .62, .35, [(0, 1), (.26, .85)]),
-          ("c", .42, .26, .62, .35, [(0, 1), (.26, .85)])],
+    attn=[("c", 0, .40, .62, .35, [(0, 1), (.40, .85)]),
+          ("c", .60, .40, .62, .35, [(0, 1), (.40, .85)]),
+          ("c", 1.20, .40, .62, .35, [(0, 1), (.40, .85)])],
 )
 # Fallback (when Core Haptics does not start, e.g. with the script running in the background from a shortcut):
 # system haptics through AudioServices. With only three system taps the AHAP patterns cannot be
@@ -403,7 +453,7 @@ FALLBACK = dict(
     error=[(0, 1521), (.20, 4095)],
     heat=[(0, 1519), (.12, 1520), (.24, 1520)],
     crit=[(0, 4095), (.60, 4095)],
-    attn=[(0, 1520), (.18, 4095)],
+    attn=[(0, 4095), (.6, 4095), (1.2, 4095)],
 )
 FB_LONG = .45
 
@@ -555,26 +605,44 @@ def _engine():
         if not send(c.c_bool)(caps, sel("supportsHaptics")):
             raise OSError("this device has no Taptic Engine")
         err = c.c_void_p(0)
-        eng = send(c.c_void_p, c.POINTER(c.c_void_p))(
-            send(c.c_void_p)(cls, sel("alloc")), sel("initAndReturnError:"), c.byref(err))
+        oc.objc_getAssociatedObject.restype = c.c_void_p
+        oc.objc_getAssociatedObject.argtypes = [c.c_void_p, c.c_void_p]
+        oc.objc_setAssociatedObject.restype = None
+        oc.objc_setAssociatedObject.argtypes = [c.c_void_p, c.c_void_p, c.c_void_p, c.c_ulong]
+        pcls = oc.objc_getClass(b"NSProcessInfo")
+        anchor = send(c.c_void_p)(pcls, sel("processInfo")) if pcls and has(pcls, "processInfo") else None
+        key = sel("viddya.haptic.engine")
+        eng, src = None, "new"
+        if anchor:
+            eng = oc.objc_getAssociatedObject(anchor, key) or None
+            if eng:
+                alive = has(eng, "startAndReturnError:") and send(c.c_bool, c.POINTER(c.c_void_p))(
+                    eng, sel("startAndReturnError:"), c.byref(err))
+                if alive:
+                    src = "reused"
+                else:
+                    oc.objc_setAssociatedObject(anchor, key, None, 1)
+                    eng = None
         if not eng:
-            raise OSError("could not create CHHapticEngine")
-        # Vibration only: no audio resources, without touching a-Shell's audio session
-        # (non-mixable .playback category: without this it could pause the user's music).
-        for name in ("setPlaysHapticsOnly:", "setIsMutedForAudio:", "setAutoShutdownEnabled:"):
-            if has(eng, name):
-                send(None, c.c_bool)(eng, sel(name), True)
-        send(c.c_bool, c.POINTER(c.c_void_p))(eng, sel("startAndReturnError:"), c.byref(err))
-        _hc.update(c=c, send=send, sel=sel, has=has, eng=eng, done=set())
+            eng = send(c.c_void_p, c.POINTER(c.c_void_p))(
+                send(c.c_void_p)(cls, sel("alloc")), sel("initAndReturnError:"), c.byref(err))
+            if not eng:
+                raise OSError("could not create CHHapticEngine")
+            for name in ("setPlaysHapticsOnly:", "setIsMutedForAudio:", "setAutoShutdownEnabled:"):
+                if has(eng, name):
+                    send(None, c.c_bool)(eng, sel(name), True)
+            send(c.c_bool, c.POINTER(c.c_void_p))(eng, sel("startAndReturnError:"), c.byref(err))
+            if anchor:
+                oc.objc_setAssociatedObject(anchor, key, eng, 1)
+                send(None)(eng, sel("release"))
+        _hc.update(c=c, send=send, sel=sel, has=has, eng=eng, done=set(), oc=oc, anchor=anchor, key=key, src=src)
     except Exception as e:
         _hc["why"] = str(e) or type(e).__name__
         raise
     return _hc
 
 
-def _engine_close():
-    """Stops and releases the engine. a-Shell runs python3 inside the same process as the app: if the engine
-    stays alive, the next run in the same terminal cannot create/start another one."""
+def _engine_drop():
     eng = _hc.pop("eng", None)
     if not eng:
         return
@@ -582,9 +650,16 @@ def _engine_close():
         c, send, sel, has = _hc["c"], _hc["send"], _hc["sel"], _hc["has"]
         if has(eng, "stopWithCompletionHandler:"):
             send(None, c.c_void_p)(eng, sel("stopWithCompletionHandler:"), None)
-        send(None)(eng, sel("release"))
+        if _hc.get("anchor"):
+            _hc["oc"].objc_setAssociatedObject(_hc["anchor"], _hc["key"], None, 1)
+        else:
+            send(None)(eng, sel("release"))
     except Exception:
         pass
+
+
+def _engine_close():
+    _hc.pop("eng", None)
 
 
 atexit.register(_engine_close)
@@ -644,7 +719,7 @@ def _play_file(h, kind):
         ok = send(c.c_bool, c.POINTER(c.c_void_p))(eng, sel("startAndReturnError:"), c.byref(err))
         ok2 = bool(ok and send(c.c_bool, c.c_void_p, c.POINTER(c.c_void_p))(
             eng, sel("playPatternFromURL:error:"), url, c.byref(err)))
-        _hc["last"] = "file: start=%s play=%s" % (bool(ok), ok2)
+        _hc["last"] = "engine=%s start=%s play=%s" % (_hc.get("src", "?"), bool(ok), ok2)
         if not ok2:
             e = _nserr(h, err)
             if e:
@@ -664,7 +739,7 @@ def haptic(kind, force=False):
             h = _engine()
             if _play_file(h, kind):
                 return True
-            _engine_close()  # engine stopped (e.g. app suspended): it is released and recreated
+            _engine_drop()
         except Exception:
             return False
     _hc["skip"] = time.time() + 15  # Core Haptics is tried again after 15 s (the failure may be temporary)
@@ -712,7 +787,7 @@ def cmd_haptic(which):
         time.sleep(.5)
     if _hc.get("why"):
         print("Core Haptics: " + _hc["why"])
-    _engine_close()  # releases the engine so the next run in this terminal works
+    _engine_close()  # the engine stays alive in the app process: the next run reuses it
     if not CFG["haptics"]:
         shutil.rmtree(HAP_DIR, ignore_errors=True)
 
@@ -737,13 +812,13 @@ def cmd_haptics(which):
             print("\n".join(CACHE_OPTIONS))
             return
         if a in ("on", "off"):
-            CFG["use_cache"] = (a == "on")
+            CFG["analysis_cache"] = (a == "on")
         elif a == "toggle":
-            CFG["use_cache"] = not CFG["use_cache"]
+            CFG["analysis_cache"] = not CFG["analysis_cache"]
         elif a != "status":
             fail(t("unknown"))
         cfg_save()
-        print("Cache: %s" % ("ON" if CFG["use_cache"] else "OFF"))
+        print("Analysis cache: %s" % ("ON" if CFG["analysis_cache"] else "OFF"))
         return
     if which.lower().startswith("thermal"):
         w = which.lower().split()
@@ -752,13 +827,13 @@ def cmd_haptics(which):
             print("\n".join(THERMAL_OPTIONS))
             return
         if a in ("on", "off"):
-            CFG["thermal_warn"] = (a == "on")
+            CFG["heat_warn"] = (a == "on")
         elif a == "toggle":
-            CFG["thermal_warn"] = not CFG["thermal_warn"]
+            CFG["heat_warn"] = not CFG["heat_warn"]
         elif a != "status":
             fail(t("unknown"))
         cfg_save()
-        print("Thermal warning: %s" % ("ON" if CFG["thermal_warn"] else "OFF"))
+        print("Heat warning: %s" % ("ON" if CFG["heat_warn"] else "OFF"))
         return
     if which in ("on", "off", "toggle"):
         CFG["haptics"] = (which == "on") or (which == "toggle" and not CFG["haptics"])
@@ -795,33 +870,50 @@ def _set_haptics(v):
 
 # (key, (label en, label es), options, getter, setter). The order here is the order in the menu.
 SETTINGS = (
-    ("lang", ("Language", "Idioma"), ("auto", "en", "es"), lambda: CFG["lang"], lambda v: CFG.__setitem__("lang", v)),
-    ("haptics", ("Haptics", "Vibracion"), ("auto", "core", "system", "off"), _get_haptics, _set_haptics),
-    ("thermal_warn", ("Thermal warning", "Aviso termico"), ONOFF) + _bool("thermal_warn"),
-    ("net_warn", ("Network warning", "Aviso de red"), ONOFF) + _bool("net_warn"),
-    ("block_cell", ("Block mobile data", "Bloquear datos moviles"), ONOFF) + _bool("block_cell"),
-    ("attn_wait", ("Attention wait (min)", "Espera de atencion (min)"), tuple(str(x) for x in ATTN_OPTIONS), lambda: str(CFG["attn_wait"]), lambda v: CFG.__setitem__("attn_wait", int(v))),
-    ("power_warn", ("Power warning", "Aviso de energia"), ONOFF) + _bool("power_warn"),
+    ("lang", ("Script language", "Idioma del script"), ("shortcut", "en", "es"), lambda: CFG["lang"], lambda v: CFG.__setitem__("lang", v)),
+    ("haptics", ("Haptics", "Vibraci\u00f3n"), ("auto", "core", "system", "off"), _get_haptics, _set_haptics),
+    ("heat_warn", ("Heat warning", "Aviso de calor"), ONOFF) + _bool("heat_warn"),
+    ("cell_warn", ("Mobile data warning", "Aviso de datos m\u00f3viles"), ONOFF) + _bool("cell_warn"),
+    ("block_cell", ("Block mobile data", "Bloquear datos m\u00f3viles"), ONOFF) + _bool("block_cell"),
+    ("max_wait", ("Max wait (min)", "Espera m\u00e1xima (min)"), tuple(str(x) for x in ATTN_OPTIONS), lambda: str(CFG["max_wait"]), lambda v: CFG.__setitem__("max_wait", int(v))),
+    ("battery_warn", ("Battery warning", "Aviso de bater\u00eda"), ONOFF) + _bool("battery_warn"),
     ("frag_threads", ("Parallel fragments", "Fragmentos paralelos"), ("1", "2", "4", "8", "16"), lambda: str(CFG["frag_threads"]), lambda v: CFG.__setitem__("frag_threads", int(v))),
     ("parallel_dl", ("Parallel downloads", "Descargas paralelas"), tuple(str(x) for x in PAR_OPTIONS), lambda: str(CFG["parallel_dl"]), lambda v: CFG.__setitem__("parallel_dl", int(v))),
-    ("use_cache", ("Cache", "Cache"), ONOFF) + _bool("use_cache"),
+    ("analysis_cache", ("Analysis cache", "Cach\u00e9 de an\u00e1lisis"), ONOFF) + _bool("analysis_cache"),
+    ("dl_cache", ("Download cache (24 h)", "Cach\u00e9 de descargas (24 h)"), ONOFF) + _bool("dl_cache"),
     ("preview", ("Preview", "Vista previa"), PREVIEW_OPTIONS, lambda: CFG["preview"], lambda v: CFG.__setitem__("preview", v)),
-    ("lock_detect", ("Wait for unlock", "Esperar desbloqueo"), ONOFF) + _bool("lock_detect"),
-    ("auto_update", ("Weekly updates", "Actualizacion semanal"), ONOFF) + _bool("auto_update"),
-    ("codec", ("Video codec", "Codec de video"), ("auto", "hevc", "h264"), lambda: CFG["codec"], lambda v: CFG.__setitem__("codec", v)),
+    ("unlock_wait", ("Wait for unlock", "Esperar desbloqueo"), ONOFF) + _bool("unlock_wait"),
+    ("auto_update", ("Weekly updates", "Actualizaci\u00f3n semanal"), ONOFF) + _bool("auto_update"),
+    ("codec", ("Video codec", "C\u00f3dec de video"), ("auto", "hevc", "h264"), lambda: CFG["codec"], lambda v: CFG.__setitem__("codec", v)),
     ("keep_hdr", ("Keep HDR", "Mantener HDR"), ONOFF) + _bool("keep_hdr"),
     ("author_mode", ("Author in list", "Autor en lista"), ("name", "handle", "both", "off"), lambda: CFG["author_mode"], lambda v: CFG.__setitem__("author_mode", v)),
     ("metadata", ("Metadata", "Metadatos"), ("off", "basic", "author", "extra", "all"), lambda: CFG["metadata"], lambda v: CFG.__setitem__("metadata", v)),
     ("show_free", ("Show free space", "Mostrar espacio libre"), ONOFF) + _bool("show_free"),
+    ("show_title", ("Show title", "Mostrar t\u00edtulo"), ONOFF) + _bool("show_title"),
+    ("show_site", ("Show site", "Mostrar sitio"), ONOFF) + _bool("show_site"),
+    ("show_ram", ("Show free RAM", "Mostrar RAM libre"), ONOFF) + _bool("show_ram"),
+    ("show_ffmpeg", ("Show ffmpeg details", "Mostrar detalles de ffmpeg"), ONOFF) + _bool("show_ffmpeg"),
 )
+
+# One glyph per setting, shown before its label; each one is the glyph of what it controls (banner / list / menu all agree)
+G_SET = {
+    "lang": G_LANG, "haptics": G_HAPTIC, "heat_warn": G_HEAT, "cell_warn": G_CELL, "block_cell": G_BLOCK,
+    "max_wait": G_TIME, "battery_warn": G_CHG, "frag_threads": G_FRAG, "parallel_dl": G_PAR,
+    "analysis_cache": G_SCAN, "dl_cache": G_CACHE, "preview": G_PREVIEW, "unlock_wait": G_PAUSE, "auto_update": G_UPDATE,
+    "codec": G_CONV, "keep_hdr": G_HDR, "author_mode": G_AUTHOR, "metadata": G_INFO,
+    "show_free": G_FREE, "show_site": G_SITE, "show_ram": G_RAM, "show_title": G_TITLE, "show_ffmpeg": G_PROC,
+}
 
 
 def pick_setting(sel):
     """Index (1..n) of the chosen setting. The menu shows "Label: value" (no number); the old "NN Label: value" still works."""
     sel = (sel or "").strip()
-    name = sel.split(": ", 1)[0].strip().lower()
+    fold = lambda s: "".join(c for c in unicodedata.normalize("NFD", s) if not unicodedata.combining(c) and c != "\ufe0e").lower()
+    name = fold(sel.split(": ", 1)[0]).strip()
     for i, r in enumerate(SETTINGS, 1):
-        if name in (r[1][0].lower(), r[1][1].lower()):
+        glyph = fold(G_SET.get(r[0], ""))
+        rest = name[len(glyph):].strip() if (glyph and name.startswith(glyph)) else name
+        if rest in (fold(r[1][0]), fold(r[1][1])):
             return i
     return pick_num(sel)
 
@@ -840,7 +932,7 @@ def cmd_settings(sel="", opt=""):
     global LANG
     L = lambda: 1 if LANG == "es" else 0
     if not sel:
-        print("\n".join("%s: %s" % (r[1][L()], r[3]()) for r in SETTINGS))
+        print("\n".join("%s %s: %s" % (G_SET[r[0]], r[1][L()], r[3]()) for r in SETTINGS))
         return
     n = pick_setting(sel)
     if not 1 <= n <= len(SETTINGS):
@@ -859,25 +951,25 @@ def cmd_settings(sel="", opt=""):
         LANG = CFG["lang"]
     if key == "haptics":
         hap_sync()
-    print("%s: %s" % (label[L()], get()))
+    if key == "dl_cache" and not CFG["dl_cache"]:
+        dlc_clean(True)
+    print("%s %s: %s" % (G_SET[key], label[L()], get()))
 
 
 # Rules (read in the a-Shell source, ExecuteLongCommandIntent/ProgressCommand):
 #  * `progress` ONLY works from the main thread: new Python threads do not have the intent
 #    session context and the call is silently ignored.
 #  * iOS watches the units (completedUnitCount). Loose text does NOT count as progress, so
-#    the heartbeat raises 1 unit (out of TOTAL) on each tick.
+#    the heartbeat raises 1 unit (out of TOTAL) on each tick. That unit is only a keep-alive for the intent: TOTAL is big
+#    (100000) so it is worth 0.001 % of the bar and never looks like progress. The bar only moves for real work (bytes
+#    downloaded, ffmpeg time); when nothing moves the TEXT says so (no connection / no data) instead of looking busy.
 # That is why the heavy work runs in a thread and the main thread only waits and reports (run_bg).
-TOTAL = 10000
-G_SCAN, G_DOWN, G_CONV, G_PROC, G_TIME, G_DONE = "\u2315", "\u2913", "\u21bb", "\u2699\ufe0e", "\u25f7", "\u2713"
-G_PAUSE = "\u23f8\ufe0e"
-G_PAR = "\u21c9"
-G_FRAG = "\u25a6"
+TOTAL = 100000
 _u = [0]
-# phases (units): analyze 0-500, download 500-8500, process 8500-9900
-U_EXTRACT = (0, 500)
-U_DOWNLOAD = (500, 8500)
-U_PROCESS = (8500, 9900)
+# phases (units): analyze 0-5000, download 5000-85000, process 85000-99000
+U_EXTRACT = (0, 5000)
+U_DOWNLOAD = (5000, 85000)
+U_PROCESS = (85000, 99000)
 
 
 def clean(text):
@@ -912,22 +1004,73 @@ def mmss(sec):
     return "%d:%02d" % (sec // 60, sec % 60)
 
 
+def wait_add(sec, why):
+    _ctx["wait_total"] = (_ctx.get("wait_total") or 0.0) + max(0.0, sec)
+    ws = _ctx.setdefault("wait_why", [])
+    if why not in ws:
+        ws.append(why)
+
+
+def site_line():
+    return ("%s %s" % (G_SITE, _site[0])) if _site[0] else ""
+
+
+def wait_secs():
+    return int(_ctx.get("wait_total") or 0)
+
+
+def wait_msg(saved=None, total=None):
+    tot = wait_secs() if total is None else int(total)
+    why = "/".join(t("w_" + k) for k in (_ctx.get("wait_why") or []))
+    head = (t("w_wait") % mmss(tot) + ((" (" + why + ")") if why else "")) if tot >= 1 else t("w_none")
+    if saved:
+        real = os.path.realpath(saved)
+        rel = os.path.relpath(real, os.path.dirname(os.path.realpath(BASE)))
+        tail = t("w_saved") % (os.path.basename(real), os.path.dirname(rel) or ".")
+    else:
+        tail = t("w_nosave")
+    return "%s %s \u00b7 %s" % (G_PAUSE, head, tail)
+
+
 _title = ["Viddya"]
 _hot = [""]          # thermal warning shown next to the banner title ("" = none); kept up to date by run_bg
 _heat = [0]          # last thermal level that was announced with a vibration (0 = none, 2 = serious, 3 = critical)
+_site = [""]         # site of the running `get` (banner title and Wi-Fi pause); "" = none or show_site off
 _clock = [""]        # timer of the running phase ("◷ 4:34"), shown in the banner title ("" = none); kept up to date by run_bg
 
 
 TITLE_MAX = 22   # characters that really fit in the banner title (the share/stop buttons cover the rest)
 
 
+_video = ["", 0.0]      # [original title of the running `get`, when it was set]
+# characters clean() would drop, swapped for look-alikes that are harmless for the shell: the title stays as written
+_LOOK = str.maketrans("'\"()?!&#*|$<>;{}[]~`\\", "\u2019\u201d\u2768\u2769\uff1f\u01c3\uff06\uff03\u2217\u01c0\uff04\u2039\u203a\uff1b\u2774\u2775\u2772\u2773\u223c\u2018\u29f5")
+
+
+def set_video(raw):
+    _video[0] = clean(str(raw or "").translate(_LOOK)) if CFG["show_title"] else ""
+    _video[1] = time.time()
+
+
+def cut_title(room):
+    v = _video[0]
+    return v if len(v) <= room else v[:room - 1].rstrip() + "\u2026"
+
+
 def title_text():
     """Banner title = name + timer + thermal warning, all in the top line, within ~30 characters (what fits there).
     If it does not fit, the "Viddya" word goes: the timer and the warning matter most. The download speed is not here:
     it goes in the text line below (extra of run_bg)."""
-    if _pw[0] > 0:
-        return "%s %s" % (G_NET["cell"], t("pausetitle"))
+    if _pw[0] > 0 or _cellwait[0]:
+        return "%s %s" % (G_BLOCK, t("pausetitle"))
+    if _video[0]:       # original title (cut to one line) + timer; the site and a warning take turns with it
+        clock = _clock[0]
+        heads = [cut_title(TITLE_MAX - (len(clock) + 1 if clock else 0))] + [x for x in (_site[0], _hot[0]) if x]
+        head = heads[int((time.time() - _video[1]) // WARN_ROT) % len(heads)]
+        return " ".join(x for x in (head, clock) if x)
     name = clean(_title[0])[:40] or "Viddya"
+    if _site[0] and name == "Viddya":
+        name = _site[0]
     extras = [x for x in (_clock[0], _hot[0]) if x]
     if not extras:
         return name
@@ -957,11 +1100,13 @@ def set_title(name=None, draw=True):
 
 _pw = [0]                      # worker threads paused right now (cellular data not allowed)
 _pw_lock = threading.Lock()
+_cellwait = [False]            # run_bg sees blocked mobile data: same notice as gate(), even if yt-dlp is stuck and never reaches gate()
 _abort = [False]               # set by the main thread when nobody attended the pause in time
 _gate = {"t": 0.0, "cell": False}
 _xfer = {"bytes": 0}           # size of the selected download (0 = unknown), set by `get`
 CELL_WARN_MB = 100             # mobile data not blocked: the banner warns about cellular data from this size
-ATTN_EVERY = 6                 # seconds between the vibrations while it waits for attention
+STALL_SEC = 10                 # seconds without any new byte before the banner says "No data" (or "no connection")
+ATTN_EVERY = 4                 # seconds between the attention vibrations (3 long ones), in every wait: unlock, Wi-Fi, etc.
 
 
 class AttnAbort(BaseException):
@@ -983,8 +1128,12 @@ def cell_blocked():
     return CFG["block_cell"] and on_cell()
 
 
-def pause_text():
-    return "%s %s" % (G_PAUSE, t("pausetxt"))
+PAUSE_PAGE = 3   # seconds each message of the pause stays in the text line (it rotates: the line only fits TEXT_MAX characters)
+
+
+def pause_text(el=0):
+    pages = ("%s %s" % (G_BLOCK, t("pausetxt")), t("pausehint1"), t("pausehint2")) + (("%s %s" % (G_SITE, _site[0]),) if _site[0] else ())
+    return pages[int(el // PAUSE_PAGE) % len(pages)]
 
 
 def gate():
@@ -1011,7 +1160,7 @@ _net_phase = [True]   # True while the running phase uses the network (analyzing
 TEXT_MAX = 30   # characters that fit in the text line of the banner (what was visible before it was cut with "...")
 
 
-def pick_text(lab, ex=""):
+def pick_text(lab, ex="", tails=("",)):
     """Text line of the banner. `lab` and `ex` can be a string or a list of versions from the most complete (with words, e.g.
     "Downloading 2/10") to the shortest (glyphs only). The first version that fits in TEXT_MAX is used; if none fits, the shortest."""
     labs = list(lab) if isinstance(lab, (list, tuple)) else [lab]
@@ -1019,15 +1168,49 @@ def pick_text(lab, ex=""):
     txt = ""
     for k in range(max(len(labs), len(exs))):
         l, e = labs[min(k, len(labs) - 1)], exs[min(k, len(exs) - 1)]
-        txt = l + ((" \u00b7 " + e) if e else "")
-        if len(txt) <= TEXT_MAX:
-            break
+        for tail in tails:       # `tails` (RAM) goes last, also from the longest to the shortest
+            txt = " \u00b7 ".join(x for x in (l, e, tail) if x)
+            if len(txt) <= TEXT_MAX:
+                return txt
+    if tails[-1]:    # RAM on and still too long: no dots and no space after the phase glyph
+        txt = " ".join(x for x in (l.replace(" ", "", 1), e, tails[-1]) if x)
     return txt
 
 
-def run_bg(fn, label, span=(0, 0), frac_fn=None, every=1.5, on_beat=None, extra=None):
+def ram_free():
+    """Free RAM of the WHOLE iPhone (not the margin of this app, that is mem_available): (free + inactive) pages from
+    host_statistics64. It is an estimate: iOS gives no official figure. None if it cannot be read."""
+    try:
+        import ctypes as c
+        libc = c.CDLL(None)
+        libc.mach_host_self.restype, libc.mach_host_self.argtypes = c.c_uint32, []
+        libc.host_statistics64.restype = c.c_int
+        libc.host_statistics64.argtypes = [c.c_uint32, c.c_int, c.c_void_p, c.POINTER(c.c_uint32)]
+        buf = (c.c_uint32 * 64)()
+        count = c.c_uint32(38)                      # HOST_VM_INFO64_COUNT
+        if libc.host_statistics64(libc.mach_host_self(), 4, buf, c.byref(count)) != 0:     # 4 = HOST_VM_INFO64
+            return None
+        page = _sysctl("hw.pagesize", "q")
+        v = (buf[0] + buf[2]) * page if page else 0   # buf[0] = free_count, buf[2] = inactive_count
+        return v or None
+    except Exception:
+        return None
+
+
+def ram_tails():
+    """Versions of the RAM text for the banner, longest first; ("",) when off or unknown."""
+    free = ram_free() if CFG["show_ram"] else None
+    if not free:
+        return ("",)
+    gb, total = free / 1073741824, ram_total()
+    long = [G_RAM + " %.1f/%.1f GB" % (gb, total / 1073741824)] if total else []
+    return tuple(long + [G_RAM + " %.1f GB" % gb, G_RAM + "%.1fG" % gb])
+
+
+def run_bg(fn, label, span=(0, 0), frac_fn=None, every=1.5, on_beat=None, extra=None, stall_fn=None):
     """Runs fn() in a thread; the main thread beats (progress) until it finishes.
-    frac_fn() -> 0..1 (or None) reads the real progress the worker thread keeps leaving."""
+    frac_fn() -> 0..1 (or None) reads the real progress the worker thread keeps leaving.
+    stall_fn() -> True when the phase has stopped receiving data (the banner then says so instead of showing speed)."""
     box = {}
 
     def work():
@@ -1044,8 +1227,9 @@ def run_bg(fn, label, span=(0, 0), frac_fn=None, every=1.5, on_beat=None, extra=
     _net_phase[0] = tuple(span) != tuple(U_PROCESS)     # converting/processing is local: no "Cell" warning then
     _clock[0] = ""
     thermal_beat()
-    report(lo, pick_text(lab()), bump=True)
+    report(lo, pick_text(lab(), "", ram_tails()), bump=True)
     was_paused, pause_t0, last_attn = False, 0.0, 0.0
+    bad_t0 = 0.0          # when the network phase stopped moving (no connection / no data); 0 = it moves
     while t.is_alive():
         t.join(every)
         if on_beat:
@@ -1071,21 +1255,41 @@ def run_bg(fn, label, span=(0, 0), frac_fn=None, every=1.5, on_beat=None, extra=
         except Exception:
             ex = ""
         # The units that go up on every `progress` call are what keeps the intent alive; the rest is only display.
-        pz = _pw[0] > 0
+        _cellwait[0] = bool(_net_phase[0] and not _abort[0] and cell_blocked())
+        pz = _pw[0] > 0 or _cellwait[0]
         now_ = time.time()
+        if was_paused and not pz and not _abort[0]:
+            wait_add(now_ - pause_t0, "net")
         if pz:
             if not was_paused:
                 pause_t0, last_attn = now_, 0.0
             if now_ - last_attn >= ATTN_EVERY:
-                buzz("attn")
+                attn_buzz()
                 last_attn = now_
-            if now_ - pause_t0 >= CFG["attn_wait"] * 60 and not _abort[0]:
+            if now_ - pause_t0 >= CFG["max_wait"] * 60 and not _abort[0]:
                 _abort[0] = True
                 _ctx["waited"] = now_ - pause_t0
+                wait_add(now_ - pause_t0, "net")
         was_paused = pz
-        report(target, pause_text() if pz else pick_text(lab(), ex), bump=True)     # (inside run_bg `t` is the thread: no t() here)
+        bad = False
+        if not pz and _net_phase[0]:
+            try:
+                bad = offline_now() or bool(stall_fn and stall_fn())
+            except Exception:
+                bad = False
+        bad_t0 = (bad_t0 or now_) if bad else 0.0
+        if pz:
+            txt = pause_text(now_ - pause_t0)
+        elif bad:
+            txt = stall_text(now_ - bad_t0)
+        else:
+            txt = pick_text(lab(), ex, ram_tails())
+        report(target, txt, bump=True)     # (inside run_bg `t` is the thread: no t() here)
         _clock[0] = "%s %s" % (G_TIME, mmss(time.time() - t0))
         set_title()
+    _cellwait[0] = False
+    if was_paused and not _abort[0]:
+        wait_add(time.time() - pause_t0, "net")
     if _clock[0]:
         _clock[0] = ""
         set_title()
@@ -1095,18 +1299,19 @@ def run_bg(fn, label, span=(0, 0), frac_fn=None, every=1.5, on_beat=None, extra=
 
 
 def attn_abort():
-    w = _ctx.get("waited") or CFG["attn_wait"] * 60
+    w = _ctx.get("waited") or CFG["max_wait"] * 60
     proc, item = _ctx.get("proc") or "", _ctx.get("item") or ""
     msg = t("abortmsg") % mmss(w)
-    print(json.dumps(dict(result_ok=False, state="aborted_unattended", lock_detection="on" if CFG["lock_detect"] else "off", waited_seconds=int(w), proc=proc, item=item,
-                          unattended="\n".join([msg, proc, item])), ensure_ascii=False))
+    tot = max(int(w), wait_secs())
+    print(json.dumps(dict(result_ok=False, state="aborted_unattended", lock_detection="on" if CFG["unlock_wait"] else "off", waited_seconds=tot, wait_msg=wait_msg(None, tot), site=site_line(), proc=proc, item=item,
+                          unattended="\n".join([msg, proc, item]), abs_file_path="", abs_file_title="", rel_file_path="", get_info="", done_msg="", files_url="", preview_mode=""), ensure_ascii=False))
     if _ctx.get("tmp"):
         shutil.rmtree(_ctx["tmp"], ignore_errors=True)
     _hot[0] = ""
     _clock[0] = ""
     _pw[0] = 0
     set_title()
-    finish("\u2715 " + (msg + " " + proc)[:110])
+    finish(G_FAIL + " " + (msg + " " + proc)[:110])
     buzz("error", True)
     sys.exit(0)
 
@@ -1118,7 +1323,7 @@ def fail(msg):
     _hot[0] = ""
     _clock[0] = ""
     set_title()
-    finish("\u2715 " + str(msg)[:120])
+    finish(G_FAIL + " " + str(msg)[:120])
     buzz("error", True)
     sys.exit(0)
 
@@ -1344,11 +1549,37 @@ def cmd_update():
         a, b = before[p], dep_version(p)
         if _dep_fail.get(p):      # it did not really update (no network...): NOT a check mark
             failed = True
-            print("%s: %s \u2717" % (p, b or "?"))
+            print("%s: %s %s" % (p, b or "?", G_FAIL))
         else:
-            print("%s: %s" % (p, (a + " \u2192 " + b) if (a and b and a != b) else ((b or "?") + " " + OK)))
+            print("%s: %s" % (p, (a + " " + G_TO + " " + b) if (a and b and a != b) else ((b or "?") + " " + G_OK)))
     if failed:
         fail(t("offline") if net_state() == "none" else t("updfail"))
+
+
+SHORTCUT_VERSION_URL = "https://raw.githubusercontent.com/ElDelDLpy/Viddya/main/shortcut/version.json"
+
+
+def cmd_shortcut(current=""):
+    """Is there a newer shortcut? Prints one JSON line (the shortcut cannot say "no connection" by itself: its URL action just fails)."""
+    import urllib.request, urllib.error
+
+    def out(**kw):
+        print(json.dumps(kw, ensure_ascii=False), flush=True)
+    if net_state() == "none":
+        return out(state="fail", msg=t("offline"))
+    try:
+        with urllib.request.urlopen(SHORTCUT_VERSION_URL, timeout=5) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        v, notes = str(d["version"]).strip(), str(d.get("notes", "")).strip()
+    except urllib.error.HTTPError as e:
+        return out(state="fail", msg="%s (HTTP %d)" % (t("updfail"), e.code))
+    except (urllib.error.URLError, OSError):
+        return out(state="fail", msg=t("offline"))
+    except (ValueError, KeyError, TypeError):
+        return out(state="fail", msg=t("updfail"))
+    if v != (current or "").strip():
+        return out(state="update", version=v, notes=notes)
+    out(state="ok", version=v)
 
 
 def has(c, prefixes):
@@ -1453,13 +1684,13 @@ def build_list(info):
         ac = (f.get("acodec") or "?").split(".")[0]
         items.append(dict(kind="a", fid=f["format_id"], ok=ok, unk=(ac == "?"), size=int(size_of(f, dur) or 0),
                           label="%s %s %s %dk%s" % (t("audio"), ac, f.get("ext"), f.get("abr") or 0,
-                                                       "" if ok else " \u2192 m4a")))
+                                                       "" if ok else " " + G_TO + " m4a")))
     # First the check (compatible as is), then the unknown codec ("?", may turn out compatible), then the rest (need
     # conversion). Video before audio. The sort is stable, so inside each group yt-dlp's own order (best first) is kept.
     items.sort(key=lambda it: (it["kind"] == "a", 0 if it["ok"] else (1 if it["unk"] else 2)))
     lines, used = [], set()
     for it in items:
-        line = "%s %s" % (OK if it["ok"] else (UNK if it["unk"] else CONV), it["label"])
+        line = "%s %s" % (G_OK if it["ok"] else (G_UNK if it["unk"] else G_CONV), it["label"])
         if line in used:
             line += " [%s]" % it["fid"]
         used.add(line)
@@ -1507,9 +1738,9 @@ def load():
 
 
 def cache_hit(url):
-    """Only with use_cache on: the saved analysis of this exact url, or None (-> normal extraction).
+    """Only with analysis_cache on: the saved analysis of this exact url, or None (-> normal extraction).
     Not used when: it is too old, it is another url, it has no formats, or the video is/was live (formats change)."""
-    if not CFG["use_cache"]:
+    if not CFG["analysis_cache"]:
         return None
     info = load_info(url, LIST_CACHE_MAX_AGE)
     if not isinstance(info, dict) or not info.get("formats"):
@@ -1535,8 +1766,164 @@ def decode_arg(s, end=""):
     return s
 
 
+URL_RE = re.compile(r"https?://[^\s<>\"\u201c\u201d\u2018\u2019\u00ab\u00bb]+", re.I)
+URL_QUOTES = "\"'\u201c\u201d\u2018\u2019\u00ab\u00bb`"
+
+
+def clean_url(s):
+    """First http(s) URL found in the text, without the quotes, brackets or punctuation that shared text sticks to it.
+    If there is none, the text without quotes and cut at the first space or line break."""
+    s = (s or "").strip()
+    m = URL_RE.search(s)
+    if not m:
+        s = s.strip(URL_QUOTES + " \t\r\n")
+        return s.split()[0] if s.split() else s
+    u = m.group(0)
+    while u:
+        last = u[-1]
+        if last in ".,;:!?'`" or (last == ")" and u.count(")") > u.count("(")) \
+                or (last == "]" and u.count("]") > u.count("[")) or last == "}":
+            u = u[:-1]
+        else:
+            break
+    return u
+
+
+# --- Download cache (24 h): the raw tracks `get` downloads, kept to be reused ---------------------
+DLC_DIR = os.path.join(CACHE_DIR, "Dl")
+DLC_MAX_AGE = 86400              # seconds a saved track stays valid (counted from the download)
+DLC_MAX_BYTES = 8 * 1024 ** 3    # cap of the whole cache; beyond it the oldest tracks go first
+_DLC_DROP = ("formats", "requested_formats", "requested_downloads", "thumbnails", "subtitles", "automatic_captions",
+             "requested_subtitles", "heatmap", "chapters", "http_headers", "_format_sort_fields")
+
+
+def dlc_key(d, url, fid):
+    """Same video + same format = same key. The video is told by site + id (so youtu.be and youtube.com links match); without an id, by the url."""
+    ident = "%s|%s" % (d.get("site") or "", d["id"]) if d.get("id") else url
+    return hashlib.sha1(("%s\0%s" % (ident, fid)).encode("utf-8")).hexdigest()[:20]
+
+
+def dlc_meta(key):
+    """(meta, path) of a valid saved track (fresh, the file is there and has the size it had), or None."""
+    try:
+        with open(os.path.join(DLC_DIR, key + ".json"), encoding="utf-8") as fh:
+            m = json.load(fh)
+        p = os.path.join(DLC_DIR, m["file"])
+        if 0 <= time.time() - m["t"] < DLC_MAX_AGE and os.path.getsize(p) == m["size"] > 0:
+            return m, p
+    except Exception:
+        pass
+    return None
+
+
+def dlc_fetch(key, tmp, i):
+    """Saved track -> tmp/sN.ext (hard link, or a copy if the link is refused). (path, info) or None. Needs no network."""
+    if not CFG["dl_cache"]:
+        return None
+    hit = dlc_meta(key)
+    if not hit:
+        return None
+    m, p = hit
+    dst = os.path.join(tmp, "s%d.%s" % (i, m["ext"]))
+    try:
+        try:
+            os.remove(dst)          # a leftover of an earlier run in the same second would make the link fail (and copying a file onto its own link too)
+        except OSError:
+            pass
+        try:
+            os.link(p, dst)
+        except OSError:
+            shutil.copyfile(p, dst)
+        return dst, (m.get("info") or {})
+    except OSError:
+        try:
+            os.remove(dst)
+        except OSError:
+            pass
+        return None
+
+
+def dlc_put(key, path, info, fid, kind, clean=None):
+    """Keeps a downloaded track (hard link: no extra space while the original is in tmp, and it survives tmp being deleted). Never raises."""
+    try:
+        if not CFG["dl_cache"] or not path or not os.path.exists(path):
+            return
+        if isinstance(info, dict) and (info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming", "post_live")):
+            return
+        os.makedirs(DLC_DIR, exist_ok=True)
+        ext = os.path.splitext(path)[1].lstrip(".") or "bin"
+        name = "%s.%s" % (key, ext)
+        dst = os.path.join(DLC_DIR, name)
+        if os.path.exists(dst):
+            os.remove(dst)
+        try:
+            os.link(path, dst)
+        except OSError:
+            shutil.copyfile(path, dst)
+        try:
+            info = clean(info) if clean else info
+        except Exception:
+            pass
+        slim = {k: v for k, v in (info or {}).items() if k not in _DLC_DROP} if isinstance(info, dict) else {}
+        meta = dict(t=time.time(), file=name, ext=ext, size=os.path.getsize(dst), fid=fid, kind=kind, info=slim)
+        tj = os.path.join(DLC_DIR, key + ".json.tmp")
+        with open(tj, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, ensure_ascii=False, default=str)
+        os.replace(tj, os.path.join(DLC_DIR, key + ".json"))
+    except Exception:
+        pass
+
+
+def dlc_clean(everything=False):
+    """Deletes expired entries, entries without their file, stray files and, beyond DLC_MAX_BYTES, the oldest ones. Never raises."""
+    try:
+        names = os.listdir(DLC_DIR)
+    except OSError:
+        return
+    now, live, used = time.time(), [], set()
+
+    def rm(*paths):
+        for q_ in paths:
+            try:
+                os.remove(q_)
+            except OSError:
+                pass
+    for nm in names:
+        p = os.path.join(DLC_DIR, nm)
+        if nm.endswith(".json"):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    m = json.load(fh)
+                f = os.path.join(DLC_DIR, m["file"])
+                ok = (not everything) and 0 <= now - m["t"] < DLC_MAX_AGE and os.path.getsize(f) == m["size"] > 0
+            except Exception:
+                ok = False
+                m, f = {}, ""
+            if ok:
+                live.append((m["t"], p, f, m["size"]))
+                used.add(os.path.basename(f))
+            else:
+                rm(p, f)
+    live.sort()
+    total = sum(x[3] for x in live)
+    while live and total > DLC_MAX_BYTES:
+        tt, pj, f, sz = live.pop(0)
+        rm(pj, f)
+        used.discard(os.path.basename(f))
+        total -= sz
+    for nm in names:       # stray files (a crash between the file and its json): only if they are old, a get may be writing one right now
+        p = os.path.join(DLC_DIR, nm)
+        if nm.endswith(".json") or nm in used:
+            continue
+        try:
+            if everything or now - os.path.getmtime(p) > 3600:
+                rm(p)
+        except OSError:
+            pass
+
+
 def cmd_list(url):
-    url = decode_arg(url)
+    url = clean_url(decode_arg(url))
     set_title()
     report(0, G_SCAN + " " + t("scan"))
     buzz("scan")
@@ -1570,18 +1957,18 @@ def cmd_list(url):
             except OSError:
                 pass
     json.dump(dict(url=url, title=info.get("title") or "video", id=info.get("id", ""), duration=info.get("duration") or 0,
-                   author=pick_author(info), handle=pick_handle(info), page=info.get("webpage_url") or url,
+                   author=pick_author(info), handle=pick_handle(info), page=info.get("webpage_url") or url, site=site_host(info, url),
                    date=info.get("upload_date") or "", desc=meta_text(info.get("description"), 1000),
                    items=items, langs=ldata), open(CACHE, "w", encoding="utf-8"), ensure_ascii=False)
     out = list(lines)
     out.append("---")  # separator: formats above, audio languages below (empty if there are not several)
     if len(ldata) >= 2:
         for code, l in sorted(ldata.items(), key=lambda kv: (not kv[1]["default"], kv[0])):
-            out.append("%s %s %s %dk%s" % (code, OK if l["ok"] else CONV, l["ext"], l["abr"],
-                                           " \u2605" if l["default"] else ""))
+            out.append("%s %s %s %dk%s" % (code, G_OK if l["ok"] else G_CONV, l["ext"], l["abr"],
+                                           " " + G_STAR if l["default"] else ""))
     fb = free_bytes() if CFG["show_free"] else None
     nl = net_line()
-    head = list_head(info) + (("\n" + nl) if nl else "") + (("\n" + G_FREE + " " + t("freegb") % ("%.1f" % (fb / 1e9))) if fb else "")  # free space (GB, like iOS) as the last line of the menu title
+    head = list_head(info, url) + (("\n" + nl) if nl else "") + (("\n" + G_FREE + " " + t("freegb") % ("%.1f" % (fb / 1e9))) if fb else "")  # free space (GB, like iOS) as the last line of the menu title
     out.append("===" + head)  # last line: author + original title for the shortcut's menus ("=" never appears in a safe text)
     print("\n".join(out))
     buzz("ready", True)
@@ -1620,8 +2007,8 @@ def cmd_langs(sel, exclude=""):
     for code, l in order:
         if code == skip:
             continue
-        print("%s %s %s %dk%s" % (code, OK if l["ok"] else CONV, l["ext"], l["abr"],
-                                  " \u2605" if l["default"] else ""))
+        print("%s %s %s %dk%s" % (code, G_OK if l["ok"] else G_CONV, l["ext"], l["abr"],
+                                  " " + G_STAR if l["default"] else ""))
 
 
 def _objc():
@@ -1770,10 +2157,11 @@ def cmd_info():
     g = lambda v: ("%.2f GB" % (v / 1e9)) if v else "?"
     print("free (iOS): %s | free (statvfs): %s" % (g(fi), g(ss)))
     print("memory available: %s%s" % (("%d MB" % (m // 1048576)) if m else "?", " (low)" if mem_low() else ""))
+    print("free RAM (device, estimate): %s" % g(ram_free()))
     rt = ram_total()
     print("device: %s | RAM: %s | low memory below: %d MB" % (device_model() or "?", ("%.1f GB" % (rt / 1073741824)) if rt else "?", low_mem_limit() // 1048576))
     hd = hw_decode()
-    print("hardware decode: %s" % (" ".join("%s %s" % (k, OK if v else "\u2717") for k, v in hd.items()) if hd else "?"))
+    print("hardware decode: %s" % (" ".join("%s %s" % (k, G_OK if v else G_FAIL) for k, v in hd.items()) if hd else "?"))
     d = device_state(True)
     b = d["bat"]
     bat = ("%d%% (%s)" % (round(b[0] * 100), {1: "unplugged", 2: "charging", 3: "full"}.get(b[1], "?"))) if b else "?"
@@ -1801,15 +2189,10 @@ THERMAL_NAMES = ("nominal", "fair", "serious", "critical")
 
 
 def thermal_level():
-    if not CFG["thermal_warn"]:
+    if not CFG["heat_warn"]:
         return 0
     s = thermal_state()
     return s if (s is not None and s >= 2) else 0
-
-
-def thermal_warn(lvl=None):
-    lvl = thermal_level() if lvl is None else lvl
-    return ("\u26a0\ufe0e %s %s" % (t("hot"), THERMAL_NAMES[lvl])) if lvl else ""
 
 
 def thermal_beat(redraw=True):
@@ -1901,7 +2284,7 @@ def net_kind():
     return "wifi" if "en0" in en else "ok"
 
 
-G_NET = {"wifi": "\u224b", "eth": "\u21c4", "cell": "\u21c5", "ok": "\u224b", "none": "\u2715"}
+G_NET = {"wifi": G_WIFI, "eth": G_ETH, "cell": G_CELL, "ok": G_WIFI, "none": G_FAIL}
 
 
 def net_line():
@@ -1913,7 +2296,7 @@ def net_line():
     if k != "cell":
         return ""
     if CFG["block_cell"]:
-        return "%s %s \u00b7 %s %s" % (G_NET[k], t("cell"), G_PAUSE, t("nodl"))
+        return "%s %s \u00b7 %s %s" % (G_NET[k], t("cell"), G_BLOCK, t("nodl"))
     return ""
 
 
@@ -1956,7 +2339,6 @@ def device_state(force=False):
 
 
 WARN_ROT = 4           # seconds each warning stays in the banner title when several apply at the same time (they rotate)
-G_WARN, G_CHG, G_DIS = "\u26a0\ufe0e", "\u26a1\ufe0e", "\u25be"
 
 
 def warn_items(lvl=None):
@@ -1964,15 +2346,15 @@ def warn_items(lvl=None):
     items = []
     if lvl:
         items.append("%s %s" % (t("hot"), THERMAL_NAMES[lvl]))
-    if CFG["power_warn"] or CFG["net_warn"]:
+    if CFG["battery_warn"] or CFG["cell_warn"]:
         d = device_state()
-        if CFG["power_warn"]:
+        if CFG["battery_warn"]:
             b = d["bat"]
             if b and b[0] <= BAT_WARN and b[1] in (1, 2):
                 items.append("%s %d%% %s" % (t("bat"), round(b[0] * 100), G_DIS if b[1] == 1 else G_CHG))
             if d["low"]:
                 items.append(t("eco"))
-        if CFG["net_warn"] and d["net"] == "cell" and _net_phase[0]:
+        if CFG["cell_warn"] and d["net"] == "cell" and _net_phase[0]:
             if not CFG["block_cell"] and _xfer["bytes"] >= CELL_WARN_MB * 1048576:
                 items.append("%s %s" % (G_NET["cell"], t("cell")))
     return items
@@ -1984,7 +2366,31 @@ def warn_text(lvl=None):
     items = warn_items(lvl)
     if not items:
         return ""
-    return "%s %s" % (G_WARN, items[int(time.time() // WARN_ROT) % len(items)])
+    item = items[int(time.time() // WARN_ROT) % len(items)]
+    heat = item.startswith(t("hot") + " ")
+    return "%s %s" % (G_HEAT if heat else G_WARN, item)
+
+
+_off = {"t": 0.0, "v": False}
+
+
+def offline_now():
+    """True while the iPhone has no route at all (read at most every 2 s; the beat of run_bg calls this). Never raises."""
+    now = time.time()
+    if now - _off["t"] >= 2 or now < _off["t"]:
+        try:
+            _off.update(t=now, v=(net_state() == "none"))
+        except Exception:
+            _off.update(t=now, v=False)
+    return _off["v"]
+
+
+def stall_text(el=0):
+    """Text line of the banner while a network phase is NOT really moving: no connection (airplane mode, no Wi-Fi) or no new
+    data for a while. It replaces the speed / fragments / hilos, which would look busy, and counts how long it has been so."""
+    if offline_now():
+        return "%s %s \u00b7 %s" % (G_NET["none"], t("offline"), mmss(el))
+    return "%s %s %s" % (G_TIME, t("nodata"), mmss(el))
 
 
 def check_online():
@@ -2008,6 +2414,7 @@ def enc_name(args):
 
 
 _ff_err = [""]
+_ff_in = [""]       # video codec of the SOURCE file being converted ("vp9", "h264"...), set by assemble; "" = unknown or no video
 
 
 def last_line(path):
@@ -2039,7 +2446,25 @@ def run_ffmpeg(args, out, tmpdir, dur=0, label=None, vib=True):
         return os.system(cmd)
     label = label or (G_CONV + " " + t("conv"))
     enc = enc_name(args)
-    run_bg(attempt, label, U_PROCESS, frac, extra=lambda: enc)
+
+    def speed():
+        """Real speed of ffmpeg (times the duration of the video per second), from its -progress file. "" until it reports one."""
+        try:
+            m = re.findall(r"speed=\s*([\d.]+)x", open(prog).read())
+            v = float(m[-1]) if m else 0.0
+        except (OSError, ValueError):
+            return ""
+        return ("%dx" % round(v) if v >= 10 else "%.1fx" % v) if v > 0 else ""
+
+    def ff_extra():
+        if not CFG["show_ffmpeg"]:
+            return enc
+        sp, src = speed(), (_ff_in[0] if enc else "")
+        full, mid = " ".join(x for x in (enc, sp, src) if x), " ".join(x for x in (enc, sp) if x)
+        return [full, full, mid, mid, enc]
+    # banner text versions (pick_text takes the first that fits in TEXT_MAX): with words / glyph only, with codec / without it
+    glyph = label.split(" ", 1)[0]
+    run_bg(attempt, [label, glyph, label, glyph, glyph] if CFG["show_ffmpeg"] else label, U_PROCESS, frac, extra=ff_extra)
     _ff_err[0] = last_line(err)
     if (not os.path.exists(out) or os.path.getsize(out) == 0) and not _ff_err[0]:
         # No file AND ffmpeg wrote no error: it most likely never ran in the worker thread (some builds only work in the
@@ -2318,7 +2743,7 @@ def hdr_change(a, b):
         return ""
     nb = hdr_label(b)
     na = hdr_label(a) if (a and a.get("src") == "file" and a.get("v")) else ""
-    return nb if (not na or na == nb) else "%s → %s" % (na, nb)
+    return nb if (not na or na == nb) else "%s %s %s" % (na, G_TO, nb)
 
 
 _vid = {}
@@ -2456,6 +2881,7 @@ def assemble(it, files, langs, title, tmp, dur, meta=None):
     checked = all(x["src"] == "file" for x in ds)
     report(U_PROCESS[0], G_PROC + " " + t("proc"), bump=True)
     x, info0, src0 = ds[0], files[0][2], q(files[0][0])
+    _ff_in[0] = x["v"] if x.get("v") not in ("", "?", None) else ""
     _vid["path"] = files[0][0]
     audio_only = it["kind"] == "a"
     good = a_good(x, True) if audio_only else False
@@ -2595,11 +3021,10 @@ def is_locked():
     return lock_notify() is True or lock_file() is True
 
 
-LOCK_EVERY = 4                 # seconds between the lock screen vibrations
 
 
-def lock_buzz():
-    """Strong vibration: three long system vibrations (Core Haptics does not play in the background)."""
+def attn_buzz():
+    """Attention vibration, the same in every wait (unlock, Wi-Fi...): three long system vibrations (Core Haptics does not play in the background)."""
     if not CFG["haptics"]:
         return
     try:
@@ -2613,25 +3038,27 @@ def lock_buzz():
 
 
 def wait_unlock():
-    """(was locked, unattended). With lock_detect on and the iPhone locked, waits for the unlock for up to attn_wait
-    minutes, with lock_buzz() (3 vibrations) every LOCK_EVERY seconds. Unlocked in time -> (False, False).
+    """(was locked, unattended). With unlock_wait on and the iPhone locked, waits for the unlock for up to max_wait
+    minutes, with attn_buzz() (3 vibrations) every ATTN_EVERY seconds. Unlocked in time -> (False, False).
     Time out -> (True, False): the file is kept and the JSON says "lock_state": "locked"."""
-    if not CFG["lock_detect"] or not is_locked():
+    if not CFG["unlock_wait"] or not is_locked():
         return False, False
     text = "Desbloquea y desliza \u2191" if LANG == "es" else "Unlock & swipe up"
     t0 = time.time()
     last_buzz = last_report = t0 - 60
     while is_locked():
         now = time.time()
-        if now - t0 >= CFG["attn_wait"] * 60:
+        if now - t0 >= CFG["max_wait"] * 60:
+            wait_add(now - t0, "unlock")
             return True, False
         if now - last_report >= 3:
             report(_u[0], text, bump=True)
             last_report = now
-        if now - last_buzz >= LOCK_EVERY:
-            lock_buzz()
+        if now - last_buzz >= ATTN_EVERY:
+            attn_buzz()
             last_buzz = now
         time.sleep(1)
+    wait_add(time.time() - t0, "unlock")
     return False, False
 
 
@@ -2671,24 +3098,28 @@ def result_json(out, info, locked=False, unattended=False):
     if CFG["preview"] != "off" and not locked:
         res["view_in_quicklook"] = True
     # lock_detection: always "on" / "off". lock_state: "locked" / "unlocked", only with detection on (off = not checked).
-    res["lock_detection"] = "on" if CFG["lock_detect"] else "off"
-    if CFG["lock_detect"]:
+    res["lock_detection"] = "on" if CFG["unlock_wait"] else "off"
+    if CFG["unlock_wait"]:
         res["lock_state"] = "locked" if locked else "unlocked"
     if unattended:
         res["unattended"] = True
+    res["waited_seconds"] = wait_secs()
+    res["wait_msg"] = wait_msg(real)
+    res["site"] = site_line()
     return json.dumps(res, ensure_ascii=False)
 
 
 def cmd_get(sel, main, extras):
     d = load()
+    _site[0] = (d.get("site") or site_host(None, d.get("page") or d.get("url"))) if CFG["show_site"] else ""
     it = d["items"][pick(sel, d["items"])]
+    set_video(d["title"])
     set_title("Viddya")
-    if CFG["lock_detect"]:
+    if CFG["unlock_wait"]:
         lock_arm()
     _xfer["bytes"] = int(it.get("size") or 0)
-    _ctx.update(proc=t("p_scan"), item=d["title"], tmp="", waited=0)
+    _ctx.update(proc=t("p_scan"), item=d["title"], tmp="", waited=0, wait_total=0.0, wait_why=[])
     report(0, G_PROC + " " + t("init"))
-    check_online()
     yt = get_ydl()
     url = d["url"]
     title = safe_title(d["title"], FILE_MAX)
@@ -2722,10 +3153,18 @@ def cmd_get(sel, main, extras):
                 else:
                     streams.append(("bestaudio[ext=m4a]/bestaudio", True, "a"))
 
-    need_b = int(it.get("size") or 0) * 2.2
+    dlc_clean()
+    keys = [dlc_key(d, url, s[0]) for s in streams]
+    all_hit = CFG["dl_cache"] and all(dlc_meta(k) for k in keys)      # every track is saved: no network needed at all
+    if not all_hit:
+        check_online()
+    need_b = 0 if all_hit else int(it.get("size") or 0) * 2.2
     fb = free_bytes() if need_b else None
     if fb is not None and fb < need_b:
-        fail(t("nospace") % ("%.1f" % (need_b / 1e9), "%.1f" % (fb / 1e9)))
+        dlc_clean(True)                                                 # the saved tracks give way before refusing the download
+        fb = free_bytes()
+        if fb is not None and fb < need_b:
+            fail(t("nospace") % ("%.1f" % (need_b / 1e9), "%.1f" % (fb / 1e9)))
 
     for old in glob.glob(os.path.join(TMP_DIR, "tmp_*")):
         try:
@@ -2746,7 +3185,7 @@ def cmd_get(sel, main, extras):
         with yt.YoutubeDL(yopts(skip_download=True)) as y:
             return y.extract_info(url, download=False)
     base = load_info(url)
-    if base is None:
+    if base is None and not all_hit:
         try:
             base = run_bg(extract_once, G_SCAN + " " + t("scan"), U_EXTRACT)
         except Exception:
@@ -2755,9 +3194,10 @@ def cmd_get(sel, main, extras):
     buzz("down")
     _ctx["proc"] = t("p_down")
     # One state per track (they download at the same time). The lock only protects the counters of finished tracks.
-    sts = [{"frac": 0.0, "sp": None, "ts": 0.0, "last": (0.0, 0), "fc": 0, "fi": 0, "ft": 1, "run": False} for _ in streams]
+    sts = [{"frac": 0.0, "sp": None, "ts": 0.0, "last": (0.0, 0), "fc": 0, "fi": 0, "ft": 1, "run": False, "dl": 0, "hk": 0.0} for _ in streams]
     st = {"ticked": 0, "done": 0}
     results = [None] * n
+    hits = set()           # tracks that came from the download cache
     lock = threading.Lock()
 
     def download_one(i):
@@ -2771,6 +3211,8 @@ def cmd_get(sel, main, extras):
             if h.get("status") == "downloading":
                 tot = h.get("total_bytes") or h.get("total_bytes_estimate") or 0
                 dl = h.get("downloaded_bytes") or 0
+                if dl != s_["dl"]:
+                    s_["dl"], s_["hk"] = dl, time.time()     # real bytes arrived (the stall detector reads this)
                 s_["frac"] = (dl / tot) if tot else s_["frac"]
                 now, sp = time.time(), h.get("speed")
                 if h.get("fragment_count"):
@@ -2785,6 +3227,12 @@ def cmd_get(sel, main, extras):
                 if sp:
                     s_["sp"], s_["ts"] = float(sp), now
         try:
+            got = dlc_fetch(keys[i], tmp, i)
+            if got:                                  # saved within the last 24 h: no network, no gate()
+                results[i] = (got[0], kind, got[1])
+                hits.add(i)
+                s_["frac"] = 1.0
+                return
             gate()
             opts = yopts(format=fid, outtmpl=os.path.join(tmp, "s%d.%%(ext)s" % i),
                          progress_hooks=[hook], noprogress=True, concurrent_fragment_downloads=s_["ft"])
@@ -2856,10 +3304,32 @@ def cmd_get(sel, main, extras):
         # versions: with the words of the label (speed with a space) | glyphs only (compact speed): pick_text takes the first that fits
         return [" ".join([spd] + tail), " ".join([spd.replace(" ", "")] + tail)]
 
-    run_bg(download_all, lambda: ["%s %s %d/%d" % (G_DOWN, t("down"), min(st["done"] + 1, n), n), "%s %d/%d" % (G_DOWN, min(st["done"] + 1, n), n)],
-           U_DOWNLOAD, lambda: sum(x["frac"] for x in sts) / n, on_beat=beat, extra=speed_txt)
+    io = {"b": -1, "h": 0.0, "t": time.time()}
+
+    def stalled():
+        """True when NO real byte has arrived for STALL_SEC: the size of the files in tmp (fragments in flight included) did not
+        change and no hook reported new bytes. It does not depend on the hook alone (HLS/DASH report once per fragment)."""
+        now = time.time()
+        if not any(x["run"] for x in sts):
+            io["t"] = now
+            return False
+        try:
+            b = sum(e.stat().st_size for e in os.scandir(tmp) if e.is_file())
+        except OSError:
+            b = io["b"]
+        hk = max(x["hk"] for x in sts)
+        if b != io["b"] or hk != io["h"]:
+            io["b"], io["h"], io["t"] = b, hk, now
+        return now - io["t"] >= STALL_SEC
+
+    run_bg(download_all, (lambda: ["%s %s" % (G_CACHE, t("cached")), G_CACHE]) if all_hit else
+           (lambda: ["%s %s %d/%d" % (G_DOWN, t("down"), min(st["done"] + 1, n), n), "%s %d/%d" % (G_DOWN, min(st["done"] + 1, n), n)]),
+           U_DOWNLOAD, lambda: sum(x["frac"] for x in sts) / n, on_beat=beat, extra=speed_txt, stall_fn=stalled)
     set_title("Viddya")
     beat()
+    for i, r in enumerate(results):                 # what was really downloaded is kept for 24 h (the cache ones are already there)
+        if r and i not in hits:
+            dlc_put(keys[i], r[0], r[2], streams[i][0], streams[i][2], getattr(yt.YoutubeDL, "sanitize_info", None))
 
     meta = dict(title=d["title"], author=d.get("author") or pick_author(base) or pick_author(files[0][2]),
                 handle=d.get("handle") or pick_handle(base) or pick_handle(files[0][2]),
@@ -2889,11 +3359,13 @@ def cmd_get(sel, main, extras):
               "conv": t("converted") + ((": " + ", ".join(conv_parts)) if conv_parts else "")}[how]
     if checked and how != "kept":
         status = (t("already") if (not it["ok"] and not converted) else t("checked")) + " \u00b7 " + status
+    if hits:
+        status += " \u00b7 %s %s %d/%d" % (G_CACHE, t("cached"), len(hits), n)
     size = "%.1f MB" % (os.path.getsize(out) / 1048576)
     locked, unattended = wait_unlock()
     _hot[0] = ""
     set_title("Viddya")
-    finish(" \u00b7 ".join([G_DONE + " " + t("done"), size] + ([hdr] if hdr else []) + [status] + (["audio: " + ", ".join(langs)] if langs else [])))
+    finish(" \u00b7 ".join([G_OK + " " + t("done"), size] + ([hdr] if hdr else []) + [status] + (["audio: " + ", ".join(langs)] if langs else [])))
     info = " \u00b7 ".join([size] + ([hdr] if hdr else []) + [status] + (["audio: " + ", ".join(langs)] if langs else []))
     print(result_json(out, info, locked, unattended), flush=True)
     buzz("done", True)
@@ -2921,6 +3393,9 @@ def main():
         return
     if sys.argv[1:] == ["info"]:
         cmd_info()
+        return
+    if sys.argv[1:2] == ["shortcut"]:
+        cmd_shortcut(sys.argv[2] if len(sys.argv) > 2 else "")
         return
     if sys.argv[1:2] == ["lock"]:
         cmd_lock(sys.argv[2] if len(sys.argv) > 2 else "0")
