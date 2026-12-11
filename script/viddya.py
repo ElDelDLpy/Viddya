@@ -47,7 +47,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.1.5.29"
+VERSION = "0.1.5.30"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -122,38 +122,56 @@ except OSError:
 #   unlock_wait  : true (default) = if locked when the file is ready, it vibrates and WAITS | false = `get` ignores the lock screen when the file is ready, it vibrates
 #                  and WAITS for the unlock (up to max_wait minutes, 3 vibrations every ATTN_EVERY s) before printing the JSON.
 # If the file is missing, corrupt or lacks keys, the default values are used and it is rewritten in full.
-CFG_DEFAULT = {"haptics": True, "haptic_mode": "auto", "lang": "shortcut", "keep_hdr": True,
-               "author_mode": "both", "metadata": "all", "show_free": True, "show_site": False, "heat_warn": True, "analysis_cache": True, "preview": "files", "unlock_wait": True, "auto_update": True, "codec": "auto",
-               "cell_warn": True, "block_cell": True, "max_wait": 4, "battery_warn": True, "frag_threads": 4, "parallel_dl": 4, "show_ram": False, "show_title": "list", "show_ffmpeg": True, "dl_cache": True}
+# --- Glyphs: ONE definition per idea, reused by the banner, the lists and the settings menu (\ufe0e = text style, never a color emoji) ---
+G_OK, G_UNK, G_FAIL = "\u2713", "\u2713?", "\u2715"
+G_SCAN, G_DOWN, G_CONV, G_PROC, G_TIME = "\u2315", "\u2913", "\u21bb", "\u2699\ufe0e", "\u25f7"
+G_PAUSE, G_BLOCK, G_CACHE = "\u23f8\ufe0e", "\u2298", "\u26c3"
+G_WARN, G_HEAT, G_CHG, G_DIS = "\u26a0\ufe0e", "\u2668\ufe0e", "\u26a1\ufe0e", "\u25be"
+G_WIFI, G_ETH, G_CELL = "\u224b", "\u21c4", "\u21c5"
+G_FRAG, G_PAR, G_RAM = "\u25a6", "\u21c9", "\u25a4"
+G_AUTHOR, G_TITLE, G_FREE, G_SITE = "\u25ce", "\u25b7", "\u26c1", "\u2302"
+G_LANG, G_HAPTIC, G_PREVIEW, G_UPDATE, G_HDR, G_INFO = "\u6587A", "\u223f", "\u2750", "\u2912", "\u2600\ufe0e", "\u2139\ufe0e"
+G_STAR, G_TO, G_PATH = "\u2605", "\u2192", "\u25b8"
+# --- Settings: ONE row per setting. Defaults, validation and the menu all come from here ---
+ONOFF = (True, False)
+# key: (glyph, label en, label es, allowed values, default). The order here is the order in the menu.
+SETTINGS = {
+    "lang": (G_LANG, "Script language", "Idioma del script", ("shortcut", "en", "es"), "shortcut"),
+    "haptics": (G_HAPTIC, "Haptics", "Vibraci\u00f3n", ("auto", "core", "system", "off"), True),
+    "heat_warn": (G_HEAT, "Heat warning", "Aviso de calor", ONOFF, True),
+    "cell_warn": (G_CELL, "Mobile data warning", "Aviso de datos m\u00f3viles", ONOFF, True),
+    "block_cell": (G_BLOCK, "Block mobile data", "Bloquear datos m\u00f3viles", ONOFF, True),
+    "max_wait": (G_TIME, "Max wait (min)", "Espera m\u00e1xima (min)", (1, 2, 4, 8, 15, 30), 4),
+    "battery_warn": (G_CHG, "Battery warning", "Aviso de bater\u00eda", ONOFF, True),
+    "frag_threads": (G_FRAG, "Parallel fragments", "Fragmentos paralelos", (1, 2, 4, 8, 16), 4),
+    "parallel_dl": (G_PAR, "Parallel downloads", "Descargas paralelas", (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000), 4),
+    "analysis_cache": (G_SCAN, "Analysis cache", "Cach\u00e9 de an\u00e1lisis", ONOFF, True),
+    "dl_cache": (G_CACHE, "Download cache (24 h)", "Cach\u00e9 de descargas (24 h)", ONOFF, True),
+    "preview": (G_PREVIEW, "Preview", "Vista previa", ("off", "files", "ashell", "ios"), "files"),
+    "unlock_wait": (G_PAUSE, "Wait for unlock", "Esperar desbloqueo", ONOFF, True),
+    "auto_update": (G_UPDATE, "Weekly updates", "Actualizaci\u00f3n semanal", ONOFF, True),
+    "codec": (G_CONV, "Video codec", "C\u00f3dec de video", ("auto", "hevc", "h264"), "auto"),
+    "keep_hdr": (G_HDR, "Keep HDR", "Mantener HDR", ONOFF, True),
+    "author_mode": (G_AUTHOR, "Author in list", "Autor en lista", ("name", "handle", "both", "off"), "both"),
+    "metadata": (G_INFO, "Metadata", "Metadatos", ("off", "basic", "author", "extra", "all"), "all"),
+    "show_free": (G_FREE, "Show free space", "Mostrar espacio libre", ONOFF, True),
+    "show_title": (G_TITLE, "Show title", "Mostrar t\u00edtulo", ("off", "list", "download", "both"), "list"),
+    "show_site": (G_SITE, "Show site", "Mostrar sitio", ONOFF, False),
+    "show_ram": (G_RAM, "Show free RAM", "Mostrar RAM libre", ONOFF, False),
+    "show_ffmpeg": (G_PROC, "Show ffmpeg details", "Mostrar detalles de ffmpeg", ONOFF, True),
+}
+# "haptics" is one menu row but two keys in config.json: haptics (on/off) and haptic_mode
+CFG_DEFAULT = {k: r[4] for k, r in SETTINGS.items()}
+CFG_DEFAULT["haptic_mode"] = "auto"
 CFG = dict(CFG_DEFAULT)
-PREVIEW_OPTIONS = ("off", "files", "ashell", "ios")
-TITLE_OPTIONS = ("off", "list", "download", "both")
-ATTN_OPTIONS = (1, 2, 4, 8, 15, 30)
-PAR_OPTIONS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000)
 
 
 def cfg_valid(k, v):
-    if k == "lang":
-        return v in ("shortcut", "en", "es")
-    if k == "haptic_mode":
-        return v in ("auto", "core", "system")
-    if k == "codec":
-        return v in ("auto", "hevc", "h264")
-    if k == "frag_threads":
-        return type(v) is int and v in (1, 2, 4, 8, 16)
-    if k == "parallel_dl":
-        return type(v) is int and v in PAR_OPTIONS
-    if k == "max_wait":
-        return type(v) is int and v in ATTN_OPTIONS
-    if k == "author_mode":
-        return v in ("name", "handle", "both", "off")
-    if k == "metadata":
-        return v in ("off", "basic", "author", "extra", "all")
-    if k == "preview":
-        return v in PREVIEW_OPTIONS
-    if k == "show_title":
-        return v in TITLE_OPTIONS
-    return isinstance(v, bool)
+    if type(v) is not type(CFG_DEFAULT[k]):
+        return False
+    if k == "haptics":
+        return True
+    return v in (("auto", "core", "system") if k == "haptic_mode" else SETTINGS[k][3])
 
 
 def cfg_save():
@@ -185,16 +203,6 @@ def cfg_load():
 
 cfg_load()
 
-# --- Glyphs: ONE definition per idea, reused by the banner, the lists and the settings menu (\ufe0e = text style, never a color emoji) ---
-G_OK, G_UNK, G_FAIL = "\u2713", "\u2713?", "\u2715"
-G_SCAN, G_DOWN, G_CONV, G_PROC, G_TIME = "\u2315", "\u2913", "\u21bb", "\u2699\ufe0e", "\u25f7"
-G_PAUSE, G_BLOCK, G_CACHE = "\u23f8\ufe0e", "\u2298", "\u26c3"
-G_WARN, G_HEAT, G_CHG, G_DIS = "\u26a0\ufe0e", "\u2668\ufe0e", "\u26a1\ufe0e", "\u25be"
-G_WIFI, G_ETH, G_CELL = "\u224b", "\u21c4", "\u21c5"
-G_FRAG, G_PAR, G_RAM = "\u25a6", "\u21c9", "\u25a4"
-G_AUTHOR, G_TITLE, G_FREE, G_SITE = "\u25ce", "\u25b7", "\u26c1", "\u2302"
-G_LANG, G_HAPTIC, G_PREVIEW, G_UPDATE, G_HDR, G_INFO = "\u6587A", "\u223f", "\u2750", "\u2912", "\u2600\ufe0e", "\u2139\ufe0e"
-G_STAR, G_TO, G_PATH = "\u2605", "\u2192", "\u25b8"
 CACHE = os.path.join(CACHE_DIR, "Viddya_cache.json")
 INFO = os.path.join(CACHE_DIR, "Viddya_info.json")
 INFO_MAX_AGE = 600  # seconds; after that the links may have expired and the video is analyzed again
@@ -858,59 +866,34 @@ def cmd_haptics(which):
 
 
 # --- Settings menu (generated here; the shortcut only shows the lines and sends back the choice) ---
-ONOFF = ("on", "off")
+def setting_get(key):
+    if key == "haptics":
+        return CFG["haptic_mode"] if CFG["haptics"] else "off"
+    v = CFG[key]
+    return ("on" if v else "off") if isinstance(v, bool) else str(v)
 
 
-def _bool(key):
-    return (lambda: "on" if CFG[key] else "off"), (lambda v: CFG.__setitem__(key, v == "on"))
-
-
-def _get_haptics():
-    return CFG["haptic_mode"] if CFG["haptics"] else "off"
-
-
-def _set_haptics(v):
-    if v == "off":
-        CFG["haptics"] = False
+def setting_set(key, v):
+    if key == "haptics":
+        CFG["haptics"] = v != "off"
+        if v != "off":
+            CFG["haptic_mode"] = v
     else:
-        CFG["haptic_mode"], CFG["haptics"] = v, True
+        CFG[key] = v
 
 
-# (key, (label en, label es), options, getter, setter). The order here is the order in the menu.
-SETTINGS = (
-    ("lang", ("Script language", "Idioma del script"), ("shortcut", "en", "es"), lambda: CFG["lang"], lambda v: CFG.__setitem__("lang", v)),
-    ("haptics", ("Haptics", "Vibraci\u00f3n"), ("auto", "core", "system", "off"), _get_haptics, _set_haptics),
-    ("heat_warn", ("Heat warning", "Aviso de calor"), ONOFF) + _bool("heat_warn"),
-    ("cell_warn", ("Mobile data warning", "Aviso de datos m\u00f3viles"), ONOFF) + _bool("cell_warn"),
-    ("block_cell", ("Block mobile data", "Bloquear datos m\u00f3viles"), ONOFF) + _bool("block_cell"),
-    ("max_wait", ("Max wait (min)", "Espera m\u00e1xima (min)"), tuple(str(x) for x in ATTN_OPTIONS), lambda: str(CFG["max_wait"]), lambda v: CFG.__setitem__("max_wait", int(v))),
-    ("battery_warn", ("Battery warning", "Aviso de bater\u00eda"), ONOFF) + _bool("battery_warn"),
-    ("frag_threads", ("Parallel fragments", "Fragmentos paralelos"), ("1", "2", "4", "8", "16"), lambda: str(CFG["frag_threads"]), lambda v: CFG.__setitem__("frag_threads", int(v))),
-    ("parallel_dl", ("Parallel downloads", "Descargas paralelas"), tuple(str(x) for x in PAR_OPTIONS), lambda: str(CFG["parallel_dl"]), lambda v: CFG.__setitem__("parallel_dl", int(v))),
-    ("analysis_cache", ("Analysis cache", "Cach\u00e9 de an\u00e1lisis"), ONOFF) + _bool("analysis_cache"),
-    ("dl_cache", ("Download cache (24 h)", "Cach\u00e9 de descargas (24 h)"), ONOFF) + _bool("dl_cache"),
-    ("preview", ("Preview", "Vista previa"), PREVIEW_OPTIONS, lambda: CFG["preview"], lambda v: CFG.__setitem__("preview", v)),
-    ("unlock_wait", ("Wait for unlock", "Esperar desbloqueo"), ONOFF) + _bool("unlock_wait"),
-    ("auto_update", ("Weekly updates", "Actualizaci\u00f3n semanal"), ONOFF) + _bool("auto_update"),
-    ("codec", ("Video codec", "C\u00f3dec de video"), ("auto", "hevc", "h264"), lambda: CFG["codec"], lambda v: CFG.__setitem__("codec", v)),
-    ("keep_hdr", ("Keep HDR", "Mantener HDR"), ONOFF) + _bool("keep_hdr"),
-    ("author_mode", ("Author in list", "Autor en lista"), ("name", "handle", "both", "off"), lambda: CFG["author_mode"], lambda v: CFG.__setitem__("author_mode", v)),
-    ("metadata", ("Metadata", "Metadatos"), ("off", "basic", "author", "extra", "all"), lambda: CFG["metadata"], lambda v: CFG.__setitem__("metadata", v)),
-    ("show_free", ("Show free space", "Mostrar espacio libre"), ONOFF) + _bool("show_free"),
-    ("show_title", ("Show title", "Mostrar t\u00edtulo"), TITLE_OPTIONS, lambda: CFG["show_title"], lambda v: CFG.__setitem__("show_title", v)),
-    ("show_site", ("Show site", "Mostrar sitio"), ONOFF) + _bool("show_site"),
-    ("show_ram", ("Show free RAM", "Mostrar RAM libre"), ONOFF) + _bool("show_ram"),
-    ("show_ffmpeg", ("Show ffmpeg details", "Mostrar detalles de ffmpeg"), ONOFF) + _bool("show_ffmpeg"),
-)
+def opt_text(o):
+    return ("on" if o else "off") if isinstance(o, bool) else str(o)
 
-# One glyph per setting, shown before its label; each one is the glyph of what it controls (banner / list / menu all agree)
-G_SET = {
-    "lang": G_LANG, "haptics": G_HAPTIC, "heat_warn": G_HEAT, "cell_warn": G_CELL, "block_cell": G_BLOCK,
-    "max_wait": G_TIME, "battery_warn": G_CHG, "frag_threads": G_FRAG, "parallel_dl": G_PAR,
-    "analysis_cache": G_SCAN, "dl_cache": G_CACHE, "preview": G_PREVIEW, "unlock_wait": G_PAUSE, "auto_update": G_UPDATE,
-    "codec": G_CONV, "keep_hdr": G_HDR, "author_mode": G_AUTHOR, "metadata": G_INFO,
-    "show_free": G_FREE, "show_site": G_SITE, "show_ram": G_RAM, "show_title": G_TITLE, "show_ffmpeg": G_PROC,
-}
+
+def setting_line(key):
+    glyph, en, es = SETTINGS[key][:3]
+    return "%s %s: %s" % (glyph, es if LANG == "es" else en, setting_get(key))
+
+
+def setting_options(key):
+    cur = setting_get(key)
+    return [opt_text(o) + (" \u2713" if opt_text(o) == cur else "") for o in SETTINGS[key][3]]
 
 
 def pick_setting(sel):
@@ -918,10 +901,10 @@ def pick_setting(sel):
     sel = (sel or "").strip()
     fold = lambda s: "".join(c for c in unicodedata.normalize("NFD", s) if not unicodedata.combining(c) and c != "\ufe0e").lower()
     name = fold(sel.split(": ", 1)[0]).strip()
-    for i, r in enumerate(SETTINGS, 1):
-        glyph = fold(G_SET.get(r[0], ""))
+    for i, r in enumerate(SETTINGS.values(), 1):
+        glyph = fold(r[0])
         rest = name[len(glyph):].strip() if (glyph and name.startswith(glyph)) else name
-        if rest in (fold(r[1][0]), fold(r[1][1])):
+        if rest in (fold(r[1]), fold(r[2])):
             return i
     return pick_num(sel)
 
@@ -938,22 +921,25 @@ def pick_option(opt, opts):
 
 def cmd_settings(sel="", opt=""):
     global LANG
-    L = lambda: 1 if LANG == "es" else 0
     if not sel:
-        print("\n".join("%s %s: %s" % (G_SET[r[0]], r[1][L()], r[3]()) for r in SETTINGS))
+        if JSON_OUT:     # whole menu in one call: {"menu": [lines], "options": {line: [options]}}
+            lines = [setting_line(k) for k in SETTINGS]
+            print(json.dumps(dict(menu=lines, options={setting_line(k): setting_options(k) for k in SETTINGS}), ensure_ascii=False))
+        else:
+            print("\n".join(setting_line(k) for k in SETTINGS))
         return
     n = pick_setting(sel)
     if not 1 <= n <= len(SETTINGS):
         fail(t("badsel"))
-    key, label, opts, get, setv = SETTINGS[n - 1]
+    key = list(SETTINGS)[n - 1]
     if not opt:
-        cur = get()
-        print("\n".join("%s%s" % (o, " \u2713" if o == cur else "") for o in opts))
+        print("\n".join(setting_options(key)))
         return
-    m = pick_option(opt, opts)
+    opts = SETTINGS[key][3]
+    m = pick_option(opt, [opt_text(o) for o in opts])
     if not 1 <= m <= len(opts):
         fail(t("badsel"))
-    setv(opts[m - 1])
+    setting_set(key, opts[m - 1])
     cfg_save()
     if key == "lang" and CFG["lang"] in ("en", "es"):
         LANG = CFG["lang"]
@@ -961,7 +947,7 @@ def cmd_settings(sel="", opt=""):
         hap_sync()
     if key == "dl_cache" and not CFG["dl_cache"]:
         dlc_clean(True)
-    print("%s %s: %s" % (G_SET[key], label[L()], get()))
+    print(setting_line(key))
 
 
 # Rules (read in the a-Shell source, ExecuteLongCommandIntent/ProgressCommand):
