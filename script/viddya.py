@@ -47,7 +47,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.1.5.31"
+VERSION = "0.1.5.34"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -73,6 +73,10 @@ except OSError:
 #   author_folder : false (default) | true = each result goes in its own folder per author inside Downloads/ (Downloads/<Author>/<file>),
 #                  named after the profile name (or the @user if there is no name). No author known = it stays in Downloads/.
 #                  Settings > Folder per author.
+#   write_mode   : "new" (default, how it always worked) | "overwrite" = what to do when a file with the same name already exists in the
+#                  destination folder: new = a variant is created (Title (2).mp4) | overwrite = the old file is replaced and the
+#                  notification says so. Everything is built in Temp/ and only at the very end (converted and checked) the result is
+#                  MOVED to Downloads/ (or the author folder), so the old file is never touched if something fails. Settings > If name exists.
 #   show_free    : true = shows the free space (GB) as the last line of the format menu title | false = hides it
 #   show_ram     : false (default) | true = the banner text line shows the free RAM of the whole iPhone / total RAM, e.g.
 #                  "\u25a4 2.1/5.6 GB" (shorter if it does not fit). Estimate: free + inactive pages. Settings > Show free RAM.
@@ -158,6 +162,7 @@ SETTINGS = {
     "author_mode": (G_AUTHOR, "Author in list", "Autor en lista", ("name", "handle", "both", "off"), "both"),
     "metadata": (G_INFO, "Metadata", "Metadatos", ("off", "basic", "author", "extra", "all"), "all"),
     "author_folder": (G_PATH, "Folder per author", "Carpeta por autor", ONOFF, False),
+    "write_mode": (G_TO, "If name exists", "Si el nombre existe", ("new", "overwrite"), "new"),
     "show_free": (G_FREE, "Show free space", "Mostrar espacio libre", ONOFF, True),
     "show_title": (G_TITLE, "Show title", "Mostrar t\u00edtulo", ("off", "list", "download", "both"), "list"),
     "show_site": (G_SITE, "Show site", "Mostrar sitio", ONOFF, False),
@@ -242,6 +247,8 @@ TXT = {
     "checked": ("checked", "revisado"),
     "already": ("already compatible", "ya era compatible"),
     "cached": ("From cache", "Desde cache"),
+    "movefail": ("could not save the result (it stays in", "no se pudo guardar el resultado (queda en"),
+    "replaced": ("Replaced the existing file", "Reemplazo el archivo existente"),
     "kept":   ("conversion failed, original kept", "no se pudo convertir, se conservo el original"),
     "convfail": ("could not convert; files kept in", "no se pudo convertir; archivos conservados en"),
     "hot":    ("Hot", "Caliente"),
@@ -2888,7 +2895,7 @@ def assemble(it, files, langs, title, tmp, dur, meta=None):
     If the conversion fails: with a single file the original is kept (kept); with several nothing is deleted (failed).
     meta = dict(title, author, url): written in the metadata of EVERY result (also in the copies). If ffmpeg refuses the
     metadata, it is tried again without it, so a download is never lost because of it.
-    The name never overwrites: if it already exists, a variant is created (Title (2).mp4)."""
+    The result is built in tmp; cmd_get moves it to Downloads/ at the end (a variant name if it exists, or replaced with write_mode "overwrite")."""
     report(U_DOWNLOAD[1], G_SCAN + " " + t("check"), bump=True)
     ds = [describe(p, i, tmp) for p, _, i in files]
     checked = all(x["src"] == "file" for x in ds)
@@ -2901,16 +2908,7 @@ def assemble(it, files, langs, title, tmp, dur, meta=None):
     ext = "m4a" if audio_only else "mp4"
     if audio_only and good and x["fmt"] == "mp3":   # loose mp3: compatible as is, kept as .mp3 (not as a fake .m4a)
         ext = "mp3"
-    dest = DOWNLOADS
-    if CFG["author_folder"]:
-        who = (meta or {}).get("author") or (meta or {}).get("handle") or ""
-        if any(ch.isalnum() for ch in who):
-            dest = os.path.join(DOWNLOADS, safe_title(who, 40))
-            try:
-                os.makedirs(dest, exist_ok=True)
-            except OSError:
-                dest = DOWNLOADS
-    out = unique_path(os.path.join(dest, "%s%s.%s" % (title, (" [%s]" % langs[0]) if audio_only and langs else "", ext)))
+    out = unique_path(os.path.join(tmp, "%s%s.%s" % (title, (" [%s]" % langs[0]) if audio_only and langs else "", ext)))   # worked on in Temp/; cmd_get moves it
     ma = meta_args(meta)
 
     def att():
@@ -3381,11 +3379,6 @@ def cmd_get(sel, main, extras):
     out, how, conv_parts, checked = assemble(it, files, langs, title, tmp, d.get("duration") or 0, meta)
     converted = how == "conv"
 
-    if not os.path.exists(out) and os.path.dirname(out) != DOWNLOADS:   # no empty author folder is left behind
-        try:
-            os.rmdir(os.path.dirname(out))
-        except OSError:
-            pass
     if how == "failed":                      # nothing is deleted: the downloaded tracks stay in tmp
         fail("%s %s%s" % (t("convfail"), tmp, (" | " + _ff_err[0]) if _ff_err[0] else ""))
     hdr = ""
@@ -3394,6 +3387,27 @@ def cmd_get(sel, main, extras):
             hdr = hdr_change(probe_hdr(_vid["path"], tmp) if _vid.get("path") and os.path.exists(_vid["path"]) else None, probe_hdr(out, tmp))
         except Exception:
             hdr = ""
+    replaced = False
+    if os.path.isfile(out) and os.path.getsize(out) > 0:   # EVERYTHING went fine: only now the result leaves Temp/ for its final folder
+        dest = DOWNLOADS
+        if CFG["author_folder"]:
+            who = meta.get("author") or meta.get("handle") or ""
+            if any(ch.isalnum() for ch in who):
+                dest = os.path.join(DOWNLOADS, safe_title(who, 40))
+        target = os.path.join(dest, os.path.basename(out))
+        try:
+            os.makedirs(dest, exist_ok=True)
+            if CFG["write_mode"] == "overwrite" and os.path.isfile(target):
+                replaced = True
+            else:
+                target = unique_path(target)
+            try:
+                os.replace(out, target)
+            except OSError:
+                shutil.move(out, target)
+            out = target
+        except OSError as e:
+            fail("%s %s | %s" % (t("movefail"), tmp, e))
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         os.remove(INFO)
@@ -3418,6 +3432,7 @@ def cmd_get(sel, main, extras):
         banner += " " + audio
     finish(banner)
     info = "\n".join([head, (mark or "\uff1d") + " " + status]
+                     + (["%s %s" % (G_TO, t("replaced"))] if replaced else [])
                      + (["%s %s %d/%d" % (G_CACHE, t("cached"), len(hits), n)] if hits else [])
                      + ([audio] if audio else []))
     print(result_json(out, info, locked, unattended), flush=True)
