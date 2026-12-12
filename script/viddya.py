@@ -47,7 +47,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.1.5.34"
+VERSION = "0.1.5.35"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -70,9 +70,10 @@ except OSError:
 #                  | "author" = basic + @user as a second author ("Name, @user")
 #                  | "extra" = basic + hidden tags Files does not show (composer = @user, date, description = original caption)
 #                  | "all" (default) = author + extra
-#   author_folder : false (default) | true = each result goes in its own folder per author inside Downloads/ (Downloads/<Author>/<file>),
-#                  named after the profile name (or the @user if there is no name). No author known = it stays in Downloads/.
-#                  Settings > Folder per author.
+#   folder_by    : "off" (default: everything in Downloads/) | "author" | "site" | "author/site" | "site/author" | "album" | "year" = how the
+#                  result is sorted into folders inside Downloads/ (Downloads/<Author>/<file>, Downloads/<Author>/<Site>/<file>...).
+#                  author = profile name (or @user) | site = e.g. "youtube.com" | album = album tag or playlist title | year = upload year.
+#                  A part that is unknown is skipped (no author = the file stays in the level above). Settings > Folder order.
 #   write_mode   : "new" (default, how it always worked) | "overwrite" = what to do when a file with the same name already exists in the
 #                  destination folder: new = a variant is created (Title (2).mp4) | overwrite = the old file is replaced and the
 #                  notification says so. Everything is built in Temp/ and only at the very end (converted and checked) the result is
@@ -161,7 +162,7 @@ SETTINGS = {
     "keep_hdr": (G_HDR, "Keep HDR", "Mantener HDR", ONOFF, True),
     "author_mode": (G_AUTHOR, "Author in list", "Autor en lista", ("name", "handle", "both", "off"), "both"),
     "metadata": (G_INFO, "Metadata", "Metadatos", ("off", "basic", "author", "extra", "all"), "all"),
-    "author_folder": (G_PATH, "Folder per author", "Carpeta por autor", ONOFF, False),
+    "folder_by": (G_PATH, "Folder order", "Orden de carpetas", ("off", "author", "site", "author/site", "site/author", "album", "year"), "off"),
     "write_mode": (G_TO, "If name exists", "Si el nombre existe", ("new", "overwrite"), "new"),
     "show_free": (G_FREE, "Show free space", "Mostrar espacio libre", ONOFF, True),
     "show_title": (G_TITLE, "Show title", "Mostrar t\u00edtulo", ("off", "list", "download", "both"), "list"),
@@ -351,6 +352,21 @@ def list_head(info, url=""):
         lines.append(G_TITLE + " " + safe_title(info.get("title"), HEAD_TITLE_MAX, True))
     site = site_host(info, url) if CFG["show_site"] else ""
     return "\n".join(lines + ([G_SITE + " " + site] if site else []))
+
+
+def folder_parts(meta, base, url):
+    """Subfolders of Downloads/ for CFG["folder_by"] ("author/site" -> ["Author", "youtube.com"]); an unknown part is skipped."""
+    meta, base = meta or {}, base if isinstance(base, dict) else {}
+    vals = {"author": meta.get("author") or meta.get("handle") or "",
+            "site": site_host(base, url),
+            "album": str(base.get("album") or base.get("playlist_title") or "").strip(),
+            "year": (str(meta.get("date") or base.get("upload_date") or "")[:4] if re.match(r"\d{4}", str(meta.get("date") or base.get("upload_date") or "")) else "")}
+    out = []
+    for k in CFG["folder_by"].split("/"):
+        v = vals.get(k, "")
+        if any(ch.isalnum() for ch in v):
+            out.append(safe_title(v, 40))
+    return out
 
 
 def unique_path(path):
@@ -3389,11 +3405,7 @@ def cmd_get(sel, main, extras):
             hdr = ""
     replaced = False
     if os.path.isfile(out) and os.path.getsize(out) > 0:   # EVERYTHING went fine: only now the result leaves Temp/ for its final folder
-        dest = DOWNLOADS
-        if CFG["author_folder"]:
-            who = meta.get("author") or meta.get("handle") or ""
-            if any(ch.isalnum() for ch in who):
-                dest = os.path.join(DOWNLOADS, safe_title(who, 40))
+        dest = os.path.join(DOWNLOADS, *folder_parts(meta, base, url))
         target = os.path.join(dest, os.path.basename(out))
         try:
             os.makedirs(dest, exist_ok=True)
