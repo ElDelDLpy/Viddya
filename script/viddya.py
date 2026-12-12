@@ -47,7 +47,7 @@ CACHE_DIR = os.path.join(BASE, "Cache")
 TMP_DIR = os.path.join(BASE, "Temp")
 HAP_DIR = os.path.join(BASE, "Haptics")
 CONFIG = os.path.join(BASE, "config.json")
-VERSION = "0.1.5.30"
+VERSION = "0.1.5.31"
 for _d in (DOWNLOADS, CACHE_DIR, TMP_DIR):
     try:
         os.makedirs(_d, exist_ok=True)
@@ -70,6 +70,9 @@ except OSError:
 #                  | "author" = basic + @user as a second author ("Name, @user")
 #                  | "extra" = basic + hidden tags Files does not show (composer = @user, date, description = original caption)
 #                  | "all" (default) = author + extra
+#   author_folder : false (default) | true = each result goes in its own folder per author inside Downloads/ (Downloads/<Author>/<file>),
+#                  named after the profile name (or the @user if there is no name). No author known = it stays in Downloads/.
+#                  Settings > Folder per author.
 #   show_free    : true = shows the free space (GB) as the last line of the format menu title | false = hides it
 #   show_ram     : false (default) | true = the banner text line shows the free RAM of the whole iPhone / total RAM, e.g.
 #                  "\u25a4 2.1/5.6 GB" (shorter if it does not fit). Estimate: free + inactive pages. Settings > Show free RAM.
@@ -154,6 +157,7 @@ SETTINGS = {
     "keep_hdr": (G_HDR, "Keep HDR", "Mantener HDR", ONOFF, True),
     "author_mode": (G_AUTHOR, "Author in list", "Autor en lista", ("name", "handle", "both", "off"), "both"),
     "metadata": (G_INFO, "Metadata", "Metadatos", ("off", "basic", "author", "extra", "all"), "all"),
+    "author_folder": (G_PATH, "Folder per author", "Carpeta por autor", ONOFF, False),
     "show_free": (G_FREE, "Show free space", "Mostrar espacio libre", ONOFF, True),
     "show_title": (G_TITLE, "Show title", "Mostrar t\u00edtulo", ("off", "list", "download", "both"), "list"),
     "show_site": (G_SITE, "Show site", "Mostrar sitio", ONOFF, False),
@@ -2897,7 +2901,16 @@ def assemble(it, files, langs, title, tmp, dur, meta=None):
     ext = "m4a" if audio_only else "mp4"
     if audio_only and good and x["fmt"] == "mp3":   # loose mp3: compatible as is, kept as .mp3 (not as a fake .m4a)
         ext = "mp3"
-    out = unique_path(os.path.join(DOWNLOADS, "%s%s.%s" % (title, (" [%s]" % langs[0]) if audio_only and langs else "", ext)))
+    dest = DOWNLOADS
+    if CFG["author_folder"]:
+        who = (meta or {}).get("author") or (meta or {}).get("handle") or ""
+        if any(ch.isalnum() for ch in who):
+            dest = os.path.join(DOWNLOADS, safe_title(who, 40))
+            try:
+                os.makedirs(dest, exist_ok=True)
+            except OSError:
+                dest = DOWNLOADS
+    out = unique_path(os.path.join(dest, "%s%s.%s" % (title, (" [%s]" % langs[0]) if audio_only and langs else "", ext)))
     ma = meta_args(meta)
 
     def att():
@@ -3368,6 +3381,11 @@ def cmd_get(sel, main, extras):
     out, how, conv_parts, checked = assemble(it, files, langs, title, tmp, d.get("duration") or 0, meta)
     converted = how == "conv"
 
+    if not os.path.exists(out) and os.path.dirname(out) != DOWNLOADS:   # no empty author folder is left behind
+        try:
+            os.rmdir(os.path.dirname(out))
+        except OSError:
+            pass
     if how == "failed":                      # nothing is deleted: the downloaded tracks stay in tmp
         fail("%s %s%s" % (t("convfail"), tmp, (" | " + _ff_err[0]) if _ff_err[0] else ""))
     hdr = ""
